@@ -6,3 +6,4 @@ shapely>=2.0
 trimesh
 mapbox-earcut
 manifold3d
+Pillow
