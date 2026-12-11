@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "1.1"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "1.2"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -907,7 +907,7 @@ def build_lamp(data, p):
 #       h(phi) = zL * (1 - R(phi) / rho_s(phi))
 # Paredes bajas -> sombra chica; paredes altas -> la sombra llega lejos (brazos, piernas...).
 
-def silhouette_mask(data, method, thr, invert, max_px=900):
+def silhouette_mask(data, method, thr, invert, max_px=900, detail=None):
     """Foto -> máscara binaria de la silueta (255 = sombra), sin huecos."""
     raw = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
     if raw is None:
@@ -958,12 +958,27 @@ def silhouette_mask(data, method, thr, invert, max_px=900):
     if (out > 0).mean() > 0.92:
         raise ValueError("La silueta ocupa toda la imagen. Probá " +
                          ("sin 'Invertir'." if invert else "'Invertir'."))
-    return out
+    if detail is None:
+        return out
+    # versión con huecos: lo claro que queda adentro de la silueta (cara, escudo, líneas...) deja pasar luz
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    d8 = m.astype(np.uint8) * 255
+    d8 = cv2.morphologyEx(cv2.morphologyEx(d8, cv2.MORPH_CLOSE, k3), cv2.MORPH_OPEN, k3)
+    d8 = cv2.bitwise_and(d8, out)
+    min_area = (0.0002 + (1 - detail / 100.0) ** 2 * 0.02) * float((out > 0).sum())
+    cn, hi = cv2.findContours(d8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if hi is not None:
+        for i, c in enumerate(cn):
+            if hi[0][i][3] != -1 and cv2.contourArea(c) < min_area:
+                cv2.drawContours(d8, [c], -1, 255, -1)
+    return out, d8
 
 
-def silhouette_geometry(mask, size_mm, dx_pct, dy_pct):
-    """Máscara -> polígono en mm sobre la pared, con la luz en (0,0), Y hacia arriba."""
+def silhouette_geometry(mask, size_mm, dx_pct, dy_pct, detail_mask=None):
+    """Máscara -> polígono en mm sobre la pared, con la luz en (0,0), Y hacia arriba.
+    Con detail_mask devuelve (silueta rellena, silueta con huecos) con la misma transformación."""
     geom = mask_to_geometry(mask, float(max(mask.shape)), 0.8)  # 1 px = 1 unidad, simplifica 0,8 px
+    gd = mask_to_geometry(detail_mask, float(max(mask.shape)), 0.8) if detail_mask is not None else None
     if geom.is_empty:
         raise ValueError("No encontré ninguna silueta.")
     minx, miny, maxx, maxy = geom.bounds
@@ -972,9 +987,12 @@ def silhouette_geometry(mask, size_mm, dx_pct, dy_pct):
     c = geom.centroid
     if not geom.contains(c):
         c = polylabel(max(polys_of(geom), key=lambda g: g.area), tolerance=1.0)
-    geom = translate(geom, -(c.x + dx_pct / 100 * size_mm), -(c.y + dy_pct / 100 * size_mm))
+    off = (-(c.x + dx_pct / 100 * size_mm), -(c.y + dy_pct / 100 * size_mm))
+    geom = translate(geom, *off)
     if not geom.contains(Point(0, 0)):
         raise ValueError("La luz quedó fuera de la silueta: movela con 'Posición de la luz'.")
+    if gd is not None:
+        return geom, translate(sh_scale(gd, k, k, origin=(0, 0)), *off)
     return geom
 
 
@@ -1014,8 +1032,13 @@ def shadow_profile(data, p):
     inner = shape.buffer(-t, join_style=2)
     if inner.is_empty or not isinstance(inner, Polygon):
         raise ValueError("La pared es demasiado gruesa para este tamaño.")
-    mask = silhouette_mask(data, p["sm_method"], p["sm_thr"], p["sm_inv"])
-    sil = silhouette_geometry(mask, p["sm_size"], p["sm_dx"], p["sm_dy"])
+    sil_d = None
+    if p["sm_holes"]:
+        mask, dmask = silhouette_mask(data, p["sm_method"], p["sm_thr"], p["sm_inv"], detail=p["sm_lines"])
+        sil, sil_d = silhouette_geometry(mask, p["sm_size"], p["sm_dx"], p["sm_dy"], dmask)
+    else:
+        mask = silhouette_mask(data, p["sm_method"], p["sm_thr"], p["sm_inv"])
+        sil = silhouette_geometry(mask, p["sm_size"], p["sm_dx"], p["sm_dy"])
 
     verts = np.vstack([np.asarray(shape.exterior.coords)[:-1], np.asarray(inner.exterior.coords)[:-1]])
     phis = np.concatenate([np.linspace(0, 2 * math.pi, 1440, endpoint=False),
@@ -1040,8 +1063,89 @@ def shadow_profile(data, p):
                  capped_pct=round(float(100 * w[raw > hmax].sum()), 1),
                  max_wall=round(float(h.max()), 1),
                  max_shadow=round(float(r_out.max() * zL / (zL - hmax)), 0))
-    return dict(shape=shape, inner=inner, sil=sil, phis=phis, r_out=r_out, r_in=r_in,
+    return dict(shape=shape, inner=inner, sil=sil, sil_d=sil_d, phis=phis, r_out=r_out, r_in=r_in,
                 h=h, rho_t=rho_t, rho_ach=rho_ach, stats=stats)
+
+
+# ---- calados en el cuerpo de la pared (huecos y líneas por donde pasa la luz)
+#   Un punto (x, y) de la pared de la habitación recibe luz por el punto de la pared de la caja que está
+#   sobre el rayo LED -> (x, y, 0). Ese punto está a la altura z = zL (1 - r/rho). Si calamos ahí, la luz
+#   pasa y ese punto de la sombra queda blanco. El calado es un tronco de pirámide con vértice en el LED.
+SLIT_MM = 0.7     # ancho mínimo de un calado en la pared de la caja
+WEB_MM = 1.0      # ancho mínimo de material entre dos calados
+BRIDGE_MM = 1.6   # ancho de los puentes que sujetan islas sueltas
+
+
+def shadow_cuts(prof, p):
+    """Zonas de la pared de la habitación que tienen que quedar iluminadas dentro de la sombra."""
+    sd = prof.get("sil_d")
+    if sd is None:
+        return None
+    zL, b = p["light_h"], p["plate"]
+    phis, r_out, rho = prof["phis"], prof["r_out"], prof["rho_ach"]
+    ach = Polygon(np.column_stack([rho * np.cos(phis), rho * np.sin(phis)])).buffer(0)
+    kf = zL / (zL - (b + 2.5))
+    kbox = sh_scale(prof["shape"], kf, kf, origin=(0, 0)).buffer(0)   # zona de la base: no se calla
+    f = float(np.median(rho / r_out))                                  # cuánto se agranda la pared -> sombra
+    carved = ach.difference(sd.buffer(0)).difference(kbox)
+    carved = carved.buffer(p["sm_cut"] * f / 2, join_style=1)
+    carved = unary_union([g for g in polys_of(carved) if g.area >= f * f])
+    # material fino entre calados no se imprime: se abre el calado
+    mat = unary_union([ach.difference(carved), kbox])
+    mat = mat.buffer(-WEB_MM * f / 2).buffer(WEB_MM * f / 2)
+    mat = unary_union([mat, kbox])
+    carved = ach.difference(mat).difference(kbox)
+    carved = unary_union([g for g in polys_of(carved) if g.area >= f * f]) if not carved.is_empty else carved
+    # islas de material sueltas: puentes verticales hasta la base
+    bridges = 0
+    for _ in range(10):
+        mat = unary_union([ach.difference(carved), kbox])
+        comps = polys_of(mat)
+        if len(comps) <= 1:
+            break
+        origin = Point(0, 0)
+        wedges = []
+        for c in comps:
+            if c.contains(origin) or c.intersects(origin):
+                continue
+            q = nearest_points(c, origin)[0]
+            ph, r0 = math.atan2(q.y, q.x), math.hypot(q.x, q.y)
+            ro = float(np.interp(np.mod(ph, 2 * math.pi), np.append(phis, 2 * math.pi), np.append(r_out, r_out[0])))
+            d = BRIDGE_MM / 2 / ro
+            far = r0 + 0.5 * f
+            wedges.append(Polygon([(0, 0), (far * math.cos(ph - d), far * math.sin(ph - d)),
+                                   (far * math.cos(ph + d), far * math.sin(ph + d))]))
+        if not wedges:
+            break
+        bridges += len(wedges)
+        carved = carved.difference(unary_union(wedges))
+    carved = carved.simplify(0.1 * f)
+    polys = [g for g in polys_of(carved) if g.area >= f * f]
+    # para cortar: se prolongan un poco por encima del borde de la pared (evita filos que coinciden)
+    ext = unary_union(polys).buffer(1.5 * f).difference(ach) if polys else Polygon()
+    cut_polys = polys_of(unary_union([unary_union(polys), ext])) if polys else []
+    return dict(polys=polys, cut_polys=cut_polys, bridges=bridges, n=len(polys), f=f)
+
+
+def make_cutter(pg, zL, phis, r_in, r_out):
+    """Calado: la forma `pg` (en la pared de la habitación) proyectada hacia el LED a través de la pared."""
+    pts = np.vstack([np.asarray(shapely.segmentize(LineString(r.coords), 2.0).coords)
+                     for r in [pg.exterior, *pg.interiors]])
+    rho = np.hypot(pts[:, 0], pts[:, 1])
+    ph = np.mod(np.arctan2(pts[:, 1], pts[:, 0]), 2 * math.pi)
+    xp = np.append(phis, 2 * math.pi)
+    ri = np.interp(ph, xp, np.append(r_in, r_in[0]))
+    ro = np.interp(ph, xp, np.append(r_out, r_out[0]))
+    t_lo, t_hi = float(np.min((ri - 1.0) / rho)), float(np.max((ro + 1.0) / rho))
+    pg = orient(pg, 1.0)
+    cs = m3d.CrossSection([np.asarray(r.coords)[:-1] for r in [pg.exterior, *pg.interiors]])
+    prism = m3d.Manifold.extrude(cs, 1.0)
+
+    def proj(v):  # (x, y, u) -> hacia el LED; t baja con u para conservar la orientación de las caras
+        t = t_hi - v[:, 2] * (t_hi - t_lo)
+        return np.column_stack([v[:, 0] * t, v[:, 1] * t, zL * (1 - t)])
+
+    return prism.warp_batch(proj)
 
 
 def keyhole_shape(yc, d_big=9.0, d_slot=4.6, slot_len=9.0):
@@ -1097,13 +1201,24 @@ def build_shadow_lamp(data, p):
         if yc - 4.5 >= Rp + 2.5:
             plate_poly, hang_ok = shape.difference(keyhole_shape(yc, slot_len=slot)), True
     plate = to_man(extrude(plate_poly, b))
-    total = plate + to_man(wall) + post
+    wall_m = to_man(wall)
+    cuts = shadow_cuts(prof, p)
+    ncut = 0
+    if cuts and cuts["polys"]:
+        cutters = [make_cutter(pg, zL, phis, r_in, r_out) for pg in cuts["cut_polys"]]
+        wall_m = wall_m - union_all(cutters)
+        ncut = cuts["n"]
+    total = plate + wall_m + post
     mesh = from_man(total)
-    info = dict(prof["stats"], hang=hang_ok)
+    if ncut:  # fuera restos microscópicos que deja el corte
+        parts = [m for m in mesh.split(only_watertight=False) if abs(m.volume) > 1.0]
+        if len(parts) < len(mesh.split(only_watertight=False)):
+            mesh = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]
+    info = dict(prof["stats"], hang=hang_ok, cuts=ncut, bridges=(cuts["bridges"] if cuts else 0))
     return mesh, prof["sil"], info
 
 
-def shadow_preview(prof):
+def shadow_preview(prof, p=None):
     """Datos livianos para dibujar en la página la sombra que va a dar la lámpara."""
     def ring(coords, n):
         a = np.asarray(coords)
@@ -1114,9 +1229,14 @@ def shadow_preview(prof):
     ph, ra = prof["phis"], prof["rho_ach"]
     g = np.linspace(0, 2 * math.pi, 361)[:-1]
     r = np.interp(g, np.append(ph, ph[0] + 2 * math.pi), np.append(ra, ra[0]))
-    return dict(target=[ring(pg.exterior.coords, 260) for pg in polys_of(prof["sil"])],
+    cuts = shadow_cuts(prof, p) if p is not None else None
+    base = prof["sil_d"] if prof.get("sil_d") is not None else prof["sil"]
+    target = [ring(r.coords, 260) for pg in polys_of(base) for r in [pg.exterior, *pg.interiors]]
+    holes = [[ring(r.coords, 160) for r in [pg.exterior, *pg.interiors]] for pg in (cuts["polys"] if cuts else [])]
+    return dict(target=target, holes=holes,
                 achieved=np.round(np.column_stack([r * np.cos(g), r * np.sin(g)]), 1).tolist(),
-                box=ring(prof["shape"].exterior.coords, 200), **prof["stats"])
+                box=ring(prof["shape"].exterior.coords, 200),
+                cuts=(cuts["n"] if cuts else 0), bridges=(cuts["bridges"] if cuts else 0), **prof["stats"])
 
 
 # ================================================================ salida
@@ -1189,6 +1309,9 @@ def parse_params(form):
         sm_dx=num("sm_dx", 0, -45, 45),
         sm_dy=num("sm_dy", 0, -45, 45),
         sm_mode=g("sm_mode", "envolvente"),
+        sm_holes=g("sm_holes", "1") in ("1", "true", "on"),
+        sm_lines=num("sm_lines", 60, 0, 100),
+        sm_cut=num("sm_cut", 0.6, 0, 1.5),
         light_h=num("light_h", 50, 30, 150),
         led_d=num("led_d", 20, 8, 45),
         plate=num("plate", 3.0, 1.5, 6.0),
@@ -1266,7 +1389,7 @@ def shadow():
         p = parse_params(request.form)
         if p["tipo"] != "sombra":
             raise ValueError("Solo para la lámpara de sombra")
-        return jsonify(shadow_preview(shadow_profile(get_file(), p)))
+        return jsonify(shadow_preview(shadow_profile(get_file(), p), p))
     except Exception as e:
         return jsonify(error=str(e)), 400
 

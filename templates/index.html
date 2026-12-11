@@ -103,6 +103,14 @@
         <option value="envolvente" selected>Rellenar con sombra (envolvente)</option>
         <option value="visible">Solo lo que se ve desde la luz</option>
       </select>
+      <label class="chk"><input type="checkbox" id="sm_holes" checked> Calar huecos y líneas en el cuerpo de la pared (la luz pasa y se ve blanco dentro de la sombra)</label>
+      <div id="g_sm_holes">
+        <label>Detalle de líneas por dentro <b id="v_sm_lines">60</b></label>
+        <input type="range" id="sm_lines" min="0" max="100" step="5" value="60">
+        <label>Engrosar los calados (mm en la pared) <b id="v_sm_cut">0.6</b></label>
+        <input type="range" id="sm_cut" min="0" max="1.5" step="0.1" value="0.6">
+        <p class="hint">Lo claro que está <b>adentro</b> de la figura (cara, escudo, líneas, huecos entre brazos y piernas) se corta en la pared de la caja, siguiendo el rayo de luz. Más detalle = más líneas finas; engrosar evita que queden calados demasiado finos para imprimir. Las partes sueltas se unen con puentes.</p>
+      </div>
       <label>Diámetro del LED (mm) <b id="v_led_d">20</b></label>
       <input type="range" id="led_d" min="8" max="40" step="1" value="20">
       <label>Base contra la pared (mm) <b id="v_plate">3</b></label>
@@ -240,7 +248,7 @@
     <div class="card" id="shadowcard">
       <div class="ttl">Sombra en la pared <span>(vista desde el cuarto)</span></div>
       <canvas id="shadow" width="900" height="560"></canvas>
-      <p class="hint"><i class="sw dash"></i> silueta pedida &nbsp; <i class="sw dark"></i> sombra que da la lámpara &nbsp; <i class="sw box"></i> la caja</p>
+      <p class="hint"><i class="sw dash"></i> línea roja: el contorno de la figura que sacó la app de tu foto &nbsp; <i class="sw dark"></i> zona oscura: la sombra que dará la lámpara &nbsp; <i class="sw box"></i> naranja: la caja (el punto es el LED) &nbsp; <i class="sw" style="border-top-width:9px;border-color:#fff3d0"></i> zonas claras dentro de la sombra: luz que pasa por los calados</p>
     </div>
     <div class="card hide" id="lithocard">
       <div class="ttl">Así se vería con luz detrás <span>(simulación aproximada, como la ve quien mira)</span></div>
@@ -256,7 +264,7 @@ import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 const ids = ["tipo","shape","size","frame","lamp_h","wall","floor","rim","layout","span","repeats","mirror","detail","blur","line",
-  "sm_method","sm_thr","sm_inv","sm_size","sm_dx","sm_dy","sm_mode","light_h","led_d","plate","hang",
+  "sm_method","sm_thr","sm_inv","sm_size","sm_dx","sm_dy","sm_mode","sm_holes","sm_lines","sm_cut","light_h","led_d","plate","hang",
   "lt_min","lt_max","lt_gamma","lt_blur","lt_res","lt_fit","lt_auto","lt_mirror",
   "lt_geom","lt_arc","lt_hang","lt_hole","lt_stand","lt_dist","lt_dup","lt_lid","lt_led","lt_h","lt_contrast","lt_bright","lt_inv"];
 const $ = id => document.getElementById(id);
@@ -371,6 +379,7 @@ async function compute() {
       if (sombra) {
         if (st.clipped_pct > 5) warn += "<br>⚠ En el " + st.clipped_pct + " % del contorno la silueta es más chica que la caja, ahí la sombra sale más gorda: agrandá la sombra o achicá la caja.";
         if (st.capped_pct > 3) warn += "<br>⚠ El " + st.capped_pct + " % del contorno pide una sombra de más de " + st.max_shadow + " mm: subí la altura de la luz o achicá la sombra.";
+        if (st.cuts) warn += "<br>Calados en la pared: " + st.cuts + (st.bridges ? " · " + st.bridges + " puente(s) para sujetar partes sueltas" : "");
         if (st.hang === false && $("hang").checked) warn += "<br>⚠ No entra el agujero para colgar con este tamaño de caja.";
       }
       setStatus((ok ? "<b>✓ Malla cerrada</b>" : "⚠ Malla con aristas abiertas (revisá en el slicer)") +
@@ -406,6 +415,11 @@ function drawShadow(d) {
   g.addColorStop(0, "#fff6dc"); g.addColorStop(0.55, "#cdbf99"); g.addColorStop(1, "#5d5442");
   c.fillStyle = g; c.fillRect(0, 0, W, H);
   path(d.achieved); c.fillStyle = "rgba(14,14,20,0.94)"; c.fill();
+  (d.holes || []).forEach(rings => {
+    c.beginPath();
+    rings.forEach(ring => { ring.forEach(([x, y], i) => i ? c.lineTo(X(x), Y(y)) : c.moveTo(X(x), Y(y))); c.closePath(); });
+    c.fillStyle = "rgba(255,243,208,0.96)"; c.fill("evenodd");
+  });
   c.setLineDash([9, 6]); c.lineWidth = 2; c.strokeStyle = "#ff5a5a";
   d.target.forEach(r => { path(r); c.stroke(); });
   c.setLineDash([]);
@@ -446,6 +460,7 @@ function syncUI() {
   $("mh_txt").textContent = cubo
     ? "Para el cubo podés elegir hasta 6 fotos juntas (frente, derecha, atrás, izquierda, arriba, abajo). Si subís menos, se repiten en orden."
     : "Para el cuadrado podés elegir hasta 4 fotos juntas (frente, derecha, atrás, izquierda). Si subís menos, se repiten en orden.";
+  $("g_sm_holes").classList.toggle("hide", !$("sm_holes").checked);
   $("v_sm_thr").textContent = $("sm_thr").value === "0" ? "auto" : $("sm_thr").value;
   $("g_repeats").classList.toggle("hide", $("layout").value !== "repetida");
   $("v_repeats").textContent = $("repeats").value === "0" ? "auto" : $("repeats").value;
