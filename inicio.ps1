@@ -13,15 +13,24 @@ $HashFile = "$VenvDir\req.hash"
 
 Write-Host "Iniciando SPL3D (InsuarCorp)..." -ForegroundColor Cyan
 
-# Función para refrescar variables de entorno tras instalar programas
 function Refresh-EnvPath {
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
                 [System.Environment]::GetEnvironmentVariable("Path", "User")
 }
 
-# 1. Verificar o instalar Python automáticamente (Git ya no es necesario)
+function Stop-Spl3dServer {
+    # Detiene cualquier proceso Python que esté corriendo app.py o desde spl3d-venv
+    Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*spl3d*" -or $_.CommandLine -like "*$EntryPoint*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 400
+}
+
+# 1. Asegurar que no haya una instancia previa bloqueando archivos
+Stop-Spl3dServer
+
+# 2. Verificar o instalar Python automáticamente
 $PythonCmd = Get-Command python -ErrorAction SilentlyContinue
-# Evitar el alias falso de Microsoft Store en Windows 10/11
 if ($PythonCmd -and $PythonCmd.Source -like "*WindowsApps*") { $PythonCmd = $null }
 
 if (-not $PythonCmd) {
@@ -32,12 +41,13 @@ if (-not $PythonCmd) {
         $PythonCmd = Get-Command python -ErrorAction SilentlyContinue
     }
     if (-not $PythonCmd) {
-        Write-Warning "No se pudo instalar Python automáticamente. Descargalo desde https://www.python.org/downloads/ (marcando 'Add Python to PATH') y volvé a ejecutar."
+        Write-Warning "No se pudo instalar Python automáticamente. Descargalo desde https://www.python.org/downloads/ y volvé a ejecutar."
         return
     }
 }
 
-# 2. Descargar y descomprimir siempre la última versión desde GitHub (sin requerir Git)
+# 3. Descargar y descomprimir siempre la última versión desde GitHub
+Set-Location $env:TEMP
 if (Test-Path $AppDir)  { Remove-Item -Recurse -Force $AppDir }
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 
@@ -46,17 +56,16 @@ Invoke-WebRequest -Uri $ZipUrl -OutFile $ZipPath
 Expand-Archive -Path $ZipPath -DestinationPath $AppDir -Force
 Remove-Item -Force $ZipPath
 
-# GitHub descomprime dentro de una subcarpeta "Spl3d-main"
 $CodeDir = Get-ChildItem -Path $AppDir -Directory | Select-Object -First 1 -ExpandProperty FullName
 Set-Location $CodeDir
 
-# 3. Crear entorno virtual permanente solo la primera vez
+# 4. Crear entorno virtual permanente solo la primera vez
 if (-not (Test-Path "$VenvDir\Scripts\python.exe")) {
     Write-Host "Preparando entorno Python por primera vez..." -ForegroundColor Yellow
     python -m venv $VenvDir
 }
 
-# 4. Instalar dependencias solo la 1.ª vez o si cambió requirements.txt
+# 5. Instalar dependencias solo la 1.ª vez o si cambió requirements.txt
 $ReqPath = Join-Path $CodeDir "requirements.txt"
 if (Test-Path $ReqPath) {
     $CurrentHash = (Get-FileHash $ReqPath -Algorithm SHA256).Hash
@@ -72,24 +81,32 @@ if (Test-Path $ReqPath) {
     }
 }
 
-# 5. Iniciar servidor y abrir navegador limpio
-$Server = Start-Process -FilePath "$VenvDir\Scripts\python.exe" -ArgumentList $EntryPoint -PassThru -WindowStyle Hidden
+# 6. Iniciar servidor
+$Server = Start-Process -FilePath "$VenvDir\Scripts\python.exe" -ArgumentList $EntryPoint -WorkingDirectory $CodeDir -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 2
 
+# 7. Buscar Edge o Chrome en rutas estándar de Windows
 $Url = "http://127.0.0.1:$Port"
 $ProfileDir = "$env:TEMP\spl3d-browser-profile"
-$BrowserExe = @("msedge.exe", "chrome.exe") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+$CandidateBrowsers = @(
+    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+)
+$BrowserPath = $CandidateBrowsers | Where-Object { Test-Path $_ } | Select-Object -First 1
 
-if ($BrowserExe) {
-    Write-Host "Abriendo SPL3D en http://127.0.0.1:$Port (cerrá la ventana para salir y limpiar)..." -ForegroundColor Cyan
-    Start-Process $BrowserExe -ArgumentList "--app=$Url --user-data-dir=$ProfileDir" -Wait
+if ($BrowserPath) {
+    Write-Host "Abriendo SPL3D en $Url (cerrá la ventana para salir y limpiar)..." -ForegroundColor Cyan
+    Start-Process -FilePath $BrowserPath -ArgumentList "--app=$Url --user-data-dir=$ProfileDir" -Wait
 } else {
     Start-Process $Url
     Read-Host "Presioná ENTER aquí cuando termines para cerrar el servidor y limpiar"
 }
 
-# 6. Limpieza total al cerrar (conservando solo $VenvDir con las librerías)
-Stop-Process -Id $Server.Id -Force -ErrorAction SilentlyContinue
+# 8. Detener servidor y eliminar todo excepto las librerías ($VenvDir)
+Stop-Spl3dServer
 Set-Location $env:TEMP
 Remove-Item -Recurse -Force $AppDir -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $ProfileDir -ErrorAction SilentlyContinue
