@@ -34,10 +34,28 @@ Para cada dirección: `altura = luz * (1 - R / distancia_silueta)`, con `R` = ra
   el dibujo con luz sobre las paredes del cuarto. Se imprime parada, sin soportes.
 - **Litofanía**: placa de espesor variable. Lo oscuro de la foto queda grueso (deja pasar poca luz)
   y lo claro queda fino, así que con una luz LED detrás se ve la foto. Espesor por defecto de
-  0,8 mm (claro) a 3,2 mm (oscuro), con marco de espesor máximo. Formas: las mismas de siempre.
-  Se imprime con capa de 0,1 mm o menos, relleno 100 %, filamento blanco o natural, y luz fría
-  (el PLA se ablanda con el calor). Se puede imprimir parada o acostada. Si la foto sale espejada
-  al mirarla desde el lado liso, usá "Espejar".
+  0,8 mm (claro) a 3,2 mm (oscuro), con marco de espesor máximo. Se imprime con capa de 0,1 mm o
+  menos, relleno 100 %, filamento blanco o natural, y luz fría (el PLA se ablanda con el calor).
+  Formatos (como en litofanias3d.com, más cuadrado y cubo):
+  - **Pared**: placa plana con la forma elegida. Opcional: *orejita con agujero* para colgar y
+    *soporte de luz* (placa parada con el lado liso al frente y un poste con copa para el LED detrás,
+    a la distancia que elijas). Sin soporte queda plana para imprimir acostada.
+  - **Pantalla de lámpara** (cilindro, arco de 60° a 340°) y **bola / esfera** (casquete, hasta 200°):
+    el relieve queda adentro y la luz va en el eje / centro. Alto automático (proporción de la foto)
+    o fijo. La esfera tiene mucho voladizo: imprimila con soportes, o preferí la pantalla.
+  - **Cuadrado**: 4 caras (abierto arriba), alto configurable, tapa opcional como pieza aparte
+    (con agujero para colgar o pasar el cable).
+  - **Cubo**: 6 caras. La de abajo es una pieza aparte (viene en el mismo STL, al lado) que se
+    encastra en el hueco; si ponés soporte de luz, el poste va sobre esa pieza.
+  - Cuadrado y cubo: subí hasta 4 / 6 fotos juntas (frente, derecha, atrás, izquierda, arriba, abajo;
+    si subís menos se repiten en orden) o marcá "Repetir la misma foto".
+  - Soporte de luz opcional en todos. Si lo sacás, ponés tu propia luz (vela LED, tira, etc.).
+  - **Ajuste de la foto**: por defecto la foto entra *entera* en el cuerpo (se escala, no se recorta;
+    lo que sobra queda fino y deja pasar luz). También se puede llenar el cuerpo recortando, o
+    estirar. Además: contraste, brillo, invertir y gamma. El navegador achica las fotos a 2400 px
+    y aplica la orientación del celular antes de subirlas.
+  Para cilindro, esfera, cuadrado y cubo la foto se mira desde afuera sin espejar; la pared con
+  soporte también. Si en la pared sin soporte sale al revés, usá "Espejar la foto".
 
 ## Disposición del dibujo (lámpara)
 

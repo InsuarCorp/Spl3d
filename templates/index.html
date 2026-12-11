@@ -48,11 +48,12 @@
 </script>
 </head>
 <body>
-<header><h1>💡 Diseños STL para lamparas </h1></header>
+<header><h1>💡 Diseños STL para lamparas  V{{ version }} </h1></header>
 <main>
   <div class="card">
     <h2>Imagen</h2>
-    <input type="file" id="image" accept="image/*">
+    <input type="file" id="image" accept="image/*" multiple>
+    <p class="hint hide" id="multihint"><span id="mh_txt"></span></p>
 
     <h2>Modelo</h2>
     <label>Tipo</label>
@@ -137,6 +138,53 @@
     <div id="g_litho" class="hide">
       <h2>Litofanía</h2>
       <p class="hint">Placa de espesor variable: lo <b>oscuro</b> de la foto queda <b>grueso</b> (deja pasar poca luz) y lo <b>claro</b> queda <b>fino</b> (deja pasar más). Se ve con una luz LED detrás.</p>
+      <label>Geometría de la placa</label>
+      <select id="lt_geom">
+        <option value="plano" selected>Pared (placa plana, con la forma elegida)</option>
+        <option value="cilindro">Pantalla de lámpara (pared curva configurable)</option>
+        <option value="esfera">Bola / esfera</option>
+        <option value="cuadrado">Cuadrado (4 caras, una foto por lado o la misma)</option>
+        <option value="cubo">Cubo (6 caras, una foto por cara o la misma)</option>
+      </select>
+      <div id="g_lt_arc">
+        <label>Arco de la curva (°) <b id="v_lt_arc">180</b></label>
+        <input type="range" id="lt_arc" min="60" max="340" step="5" value="180">
+        <p class="hint">La foto ocupa todo el arco. Más grados = más cerrado. La esfera se limita a 200°.</p>
+      </div>
+      <div id="g_lt_h" class="hide">
+        <label>Alto (mm) <b id="v_lt_h">auto</b></label>
+        <input type="range" id="lt_h" min="0" max="250" step="5" value="0">
+        <p class="hint">“auto”: pantalla y bola toman la proporción de la foto; el cuadrado es parejo (alto = lado).</p>
+      </div>
+      <div id="g_lt_cube" class="hide">
+        <label class="chk"><input type="checkbox" id="lt_dup"> <span id="dup_lbl">Repetir la misma foto en todas las caras</span></label>
+      </div>
+      <div id="g_lt_lid" class="hide">
+        <label>Tapa</label>
+        <select id="lt_lid">
+          <option value="con" selected>Con tapa (pieza aparte, al lado)</option>
+          <option value="sin">Sin tapa (abierto arriba)</option>
+        </select>
+      </div>
+      <div id="g_lt_hang">
+        <label class="chk"><input type="checkbox" id="lt_hang"> <span id="hang_lbl">Perforación para colgar (orejita arriba)</span></label>
+        <div id="g_lt_hole" class="hide">
+          <label>Diámetro del agujero (mm) <b id="v_lt_hole">4</b></label>
+          <input type="range" id="lt_hole" min="3" max="8" step="0.5" value="4">
+        </div>
+      </div>
+      <div id="g_lt_stand">
+        <label class="chk"><input type="checkbox" id="lt_stand" checked> <span id="stand_lbl">Con soporte para la luz (base + poste para un LED)</span></label>
+        <div id="g_lt_dist">
+          <label>Distancia del LED a la placa (mm) <b id="v_lt_dist">50</b></label>
+          <input type="range" id="lt_dist" min="25" max="150" step="5" value="50">
+        </div>
+      </div>
+      <div id="g_lt_led">
+        <label>Diámetro del LED / foco que entra en el poste (mm) <b id="v_lt_led">20</b></label>
+        <input type="range" id="lt_led" min="8" max="45" step="1" value="20">
+        <p class="hint">El poste tiene una copa de ese diámetro, a la altura del centro del cuerpo.</p>
+      </div>
       <label>Espesor en las zonas claras (mm) <b id="v_lt_min">0.8</b></label>
       <input type="range" id="lt_min" min="0.4" max="1.6" step="0.1" value="0.8">
       <label>Espesor en las zonas oscuras (mm) <b id="v_lt_max">3.2</b></label>
@@ -149,15 +197,21 @@
       <label class="chk"><input type="checkbox" id="lt_auto" checked> Autocontraste (usa todo el rango de espesores)</label>
       <label>Ajuste de la foto</label>
       <select id="lt_fit">
-        <option value="cubrir" selected>Llenar la forma (recorta los bordes)</option>
-        <option value="entera">Foto entera (con bordes claros)</option>
+        <option value="entera" selected>Foto entera: se ajusta al cuerpo, sin recortar</option>
+        <option value="cubrir">Llenar el cuerpo (recorta lo que sobra)</option>
+        <option value="estirar">Estirar para llenar (deforma la foto)</option>
       </select>
+      <label>Contraste <b id="v_lt_contrast">0</b></label>
+      <input type="range" id="lt_contrast" min="-50" max="100" step="5" value="0">
+      <label>Brillo <b id="v_lt_bright">0</b></label>
+      <input type="range" id="lt_bright" min="-50" max="50" step="5" value="0">
+      <label class="chk"><input type="checkbox" id="lt_inv"> Invertir imagen (negativo)</label>
       <label>Marco (mm) <b id="v_frame">4</b></label>
       <input type="range" id="frame" min="1" max="20" step="0.5" value="4">
       <label>Paso de la malla (mm por píxel) <b id="v_lt_res">0.3</b></label>
       <input type="range" id="lt_res" min="0.15" max="0.6" step="0.05" value="0.3">
       <p class="hint">Más chico = más detalle, pero archivo más pesado.</p>
-      <label class="chk"><input type="checkbox" id="lt_mirror"> Espejar (para mirarla desde el lado liso)</label>
+      <label class="chk"><input type="checkbox" id="lt_mirror"> Espejar la foto (si se ve al revés)</label>
     </div>
 
     <div id="g_draw" class="hide">
@@ -189,7 +243,7 @@
       <p class="hint"><i class="sw dash"></i> silueta pedida &nbsp; <i class="sw dark"></i> sombra que da la lámpara &nbsp; <i class="sw box"></i> la caja</p>
     </div>
     <div class="card hide" id="lithocard">
-      <div class="ttl">Así se vería con luz detrás <span>(simulación aproximada, vista desde el lado con relieve)</span></div>
+      <div class="ttl">Así se vería con luz detrás <span>(simulación aproximada, como la ve quien mira)</span></div>
       <img id="lithoimg" alt="" style="width:100%;max-height:560px;object-fit:contain;border-radius:8px;background:#15171b;display:block">
       <p class="hint">Imprimila con capa de 0,1 mm o menos, relleno 100 % y filamento blanco o natural. Luz LED fría detrás (el PLA se ablanda con el calor).</p>
     </div>
@@ -203,7 +257,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 const ids = ["tipo","shape","size","frame","lamp_h","wall","floor","rim","layout","span","repeats","mirror","detail","blur","line",
   "sm_method","sm_thr","sm_inv","sm_size","sm_dx","sm_dy","sm_mode","light_h","led_d","plate","hang",
-  "lt_min","lt_max","lt_gamma","lt_blur","lt_res","lt_fit","lt_auto","lt_mirror"];
+  "lt_min","lt_max","lt_gamma","lt_blur","lt_res","lt_fit","lt_auto","lt_mirror",
+  "lt_geom","lt_arc","lt_hang","lt_hole","lt_stand","lt_dist","lt_dup","lt_lid","lt_led","lt_h","lt_contrast","lt_bright","lt_inv"];
 const $ = id => document.getElementById(id);
 
 // ---------------------------------------------------------------- visor 3D
@@ -253,18 +308,35 @@ function showSTL(buf, az) {
 }
 
 // ---------------------------------------------------------------- estado
-let timer = null, ctrl = null, lastBlob = null, lastKey = "";
+let timer = null, ctrl = null, lastBlob = null, lastKey = "", prepped = [];
+
+// Dimensiona cada foto (máx. 2400 px, con la orientación del celular aplicada) antes de subirla.
+async function prepare() {
+  const files = [...$("image").files].slice(0, 6);
+  prepped = await Promise.all(files.map(async f => {
+    try {
+      const bmp = await createImageBitmap(f);
+      const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+      const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height);
+      x.drawImage(bmp, 0, 0, c.width, c.height);
+      const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.92));
+      return new File([blob], f.name.replace(/\.\w+$/, "") + ".jpg", { type: "image/jpeg" });
+    } catch (e) { return f; }
+  }));
+}
 
 function formData() {
   const fd = new FormData();
-  fd.append("image", $("image").files[0]);
+  prepped.forEach(f => fd.append("image", f));
   ids.forEach(i => fd.append(i, $(i).type === "checkbox" ? ($(i).checked ? "1" : "0") : $(i).value));
   return fd;
 }
 function setStatus(html, cls) { const s = $("status"); s.className = cls || ""; s.innerHTML = html; }
 
 async function compute() {
-  if (!$("image").files[0]) return;
+  if (!prepped.length) return;
   if (ctrl) ctrl.abort();
   ctrl = new AbortController();
   $("spin").classList.add("on");
@@ -306,7 +378,8 @@ async function compute() {
       $("b_stl").disabled = false; $("b_svg").disabled = false;
       if (litho) {
         setStatus((ok ? "<b>✓ Malla cerrada</b>" : "⚠ Malla con aristas abiertas") + " · " + (st.dims || []).join(" × ") +
-          " mm · espesor " + st.t_min + " a " + st.t_max + " mm · " + Math.round((st.tris || 0) / 1000) + "k triángulos", ok ? "ok" : "");
+          " mm · espesor " + st.t_min + " a " + st.t_max + " mm · " + Math.round((st.tris || 0) / 1000) + "k triángulos" +
+          (st.piezas > 1 ? "<br>Son 2 piezas en el mismo STL: " + ($("lt_geom").value === "cubo" ? "el cubo y su cara de abajo (se encastra en el hueco)" : "el cuerpo y la tapa") + ", una al lado de la otra. Separalas en el slicer." : ""), ok ? "ok" : "");
       }
       if (st.natural_span) {
         $("natural").textContent = "Sin deformar, la imagen ocupa ≈ " + st.natural_span +
@@ -350,6 +423,29 @@ function syncUI() {
   $("shadowcard").classList.toggle("hide", !sombra);
   $("lithocard").classList.toggle("hide", !litho);
   $("b_svg").classList.toggle("hide", litho);
+  const g = $("lt_geom").value, plano = g === "plano", cubo = g === "cubo", cuad = g === "cuadrado", curva = g === "cilindro" || g === "esfera";
+  $("shape").previousElementSibling.classList.toggle("hide", litho && !plano);
+  $("shape").classList.toggle("hide", litho && !plano);
+  $("g_lt_arc").classList.toggle("hide", !curva);
+  $("lt_arc").max = g === "esfera" ? 200 : 340;
+  if (+$("lt_arc").value > +$("lt_arc").max) { $("lt_arc").value = $("lt_arc").max; $("v_lt_arc").textContent = $("lt_arc").value; }
+  $("g_lt_cube").classList.toggle("hide", !(cubo || cuad));
+  $("g_lt_lid").classList.toggle("hide", !cuad);
+  $("g_lt_h").classList.toggle("hide", !(curva || cuad));
+  $("v_lt_h").textContent = $("lt_h").value === "0" ? "auto" : $("lt_h").value;
+  $("dup_lbl").textContent = "Repetir la misma foto en las " + (cubo ? 6 : 4) + " caras";
+  const canHang = plano || cuad;
+  $("g_lt_hang").classList.toggle("hide", !canHang);
+  $("hang_lbl").textContent = cuad ? "Agujero en la tapa para colgar / pasar el cable" : "Perforación para colgar (orejita arriba)";
+  $("g_lt_hole").classList.toggle("hide", !canHang || !$("lt_hang").checked);
+  $("stand_lbl").textContent = plano ? "Con soporte para la luz (base parada + poste para un LED)"
+    : cubo ? "Con soporte para la luz (poste para un LED en la cara de abajo)" : "Con soporte para la luz (base + poste para un LED)";
+  $("g_lt_dist").classList.toggle("hide", !plano || !$("lt_stand").checked);
+  $("g_lt_led").classList.toggle("hide", !$("lt_stand").checked);
+  $("multihint").classList.toggle("hide", !(litho && (cubo || cuad)));
+  $("mh_txt").textContent = cubo
+    ? "Para el cubo podés elegir hasta 6 fotos juntas (frente, derecha, atrás, izquierda, arriba, abajo). Si subís menos, se repiten en orden."
+    : "Para el cuadrado podés elegir hasta 4 fotos juntas (frente, derecha, atrás, izquierda). Si subís menos, se repiten en orden.";
   $("v_sm_thr").textContent = $("sm_thr").value === "0" ? "auto" : $("sm_thr").value;
   $("g_repeats").classList.toggle("hide", $("layout").value !== "repetida");
   $("v_repeats").textContent = $("repeats").value === "0" ? "auto" : $("repeats").value;
@@ -357,17 +453,17 @@ function syncUI() {
 }
 
 ids.forEach(i => $(i).addEventListener("input", () => {
-  const v = $("v_" + i); if (v && i !== "repeats" && i !== "span" && i !== "sm_thr") v.textContent = $(i).value;
-  if (i === "tipo" || i === "shape" || i === "layout") framed = false;
+  const v = $("v_" + i); if (v && i !== "repeats" && i !== "span" && i !== "sm_thr" && i !== "lt_h") v.textContent = $(i).value;
+  if (i === "tipo" || i === "shape" || i === "layout" || i === "lt_geom" || i === "lt_stand") framed = false;
   syncUI(); schedule();
 }));
-$("image").addEventListener("change", () => { framed = false; schedule(); });
+$("image").addEventListener("change", async () => { framed = false; await prepare(); schedule(); });
 
 $("b_stl").onclick = () => {
   if (!lastBlob) return;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(lastBlob);
-  a.download = ({ lampara: "lampara_", litofania: "litofania_", sombra: "sombra_" }[$("tipo").value]) + $("shape").value + ".stl";
+  a.download = ({ lampara: "lampara_", litofania: "litofania_", sombra: "sombra_" }[$("tipo").value]) + ($("tipo").value === "litofania" ? $("lt_geom").value : $("shape").value) + ".stl";
   a.click();
 };
 $("b_svg").onclick = async e => {
