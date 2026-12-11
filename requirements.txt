@@ -1,0 +1,8 @@
+flask
+gunicorn
+opencv-python-headless
+numpy
+shapely>=2.0
+trimesh
+mapbox-earcut
+manifold3d

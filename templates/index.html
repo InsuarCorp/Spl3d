@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lámpara Line Art</title>
+<style>
+  :root { --bg:#14161a; --card:#1e2127; --fg:#e8e8e8; --acc:#ffb84d; --mut:#8a8f98; --line:#2a2e36; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:14px 24px; border-bottom:1px solid var(--line); }
+  h1 { margin:0; font-size:19px; }
+  main { display:grid; grid-template-columns:350px 1fr; gap:18px; padding:18px; max-width:1300px; margin:auto; }
+  @media (max-width:860px){ main{grid-template-columns:1fr;} }
+  .card { background:var(--card); border-radius:12px; padding:16px; }
+  h2 { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--mut); margin:18px 0 0; padding-top:12px; border-top:1px solid var(--line); }
+  h2:first-of-type { border:0; margin-top:6px; padding-top:0; }
+  label { display:block; margin:10px 0 4px; color:var(--mut); font-size:13px; }
+  label b { color:var(--fg); float:right; font-weight:600; }
+  label.chk { display:flex; gap:8px; align-items:center; color:var(--fg); margin-top:12px; }
+  input[type=range] { width:100%; accent-color:var(--acc); }
+  select, input[type=file] { width:100%; background:#2a2e36; color:var(--fg); border:0; border-radius:8px; padding:8px; }
+  .row { display:flex; gap:8px; margin-top:16px; }
+  button { flex:1; padding:11px; border:0; border-radius:8px; background:var(--acc); color:#222; font-weight:700; cursor:pointer; }
+  button.sec { background:#2a2e36; color:var(--fg); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  #viewer { position:relative; min-height:520px; height:72vh; background:radial-gradient(circle at 50% 35%, #2b2f38, #101216); border-radius:12px; overflow:hidden; }
+  #viewer canvas { display:block; width:100%; height:100%; }
+  #status { position:absolute; left:12px; bottom:12px; right:12px; font-size:13px; color:var(--mut); pointer-events:none; }
+  #status.err { color:#ff8a80; }
+  #status.ok b { color:#8be28b; }
+  #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--mut); text-align:center; padding:20px; pointer-events:none; }
+  .hint { color:var(--mut); font-size:12px; margin:6px 0 0; line-height:1.4; }
+  .hide { display:none !important; }
+  .spin { position:absolute; top:12px; right:14px; color:var(--acc); font-size:13px; opacity:0; transition:opacity .2s; }
+  .spin.on { opacity:1; }
+  #right { display:flex; flex-direction:column; gap:18px; min-width:0; }
+  #shadowcard .ttl { font-weight:600; margin-bottom:10px; }
+  #shadowcard .ttl span { color:var(--mut); font-weight:400; font-size:13px; }
+  #shadow { width:100%; height:auto; border-radius:8px; display:block; background:#15171b; }
+  .sw { display:inline-block; width:18px; height:0; border-top:2px solid; vertical-align:middle; margin-right:4px; }
+  .sw.dash { border-top-style:dashed; border-color:#ff6b6b; }
+  .sw.dark { border-top-width:9px; border-color:#1a1a22; }
+  .sw.box { border-color:#ffb84d; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "/static/vendor/three/three.module.js", "three/addons/": "/static/vendor/three/addons/" } }
+</script>
+</head>
+<body>
+<header><h1>💡 Foto → Line Art → STL</h1></header>
+<main>
+  <div class="card">
+    <h2>Imagen</h2>
+    <input type="file" id="image" accept="image/*">
+
+    <h2>Modelo</h2>
+    <label>Tipo</label>
+    <select id="tipo">
+      <option value="sombra" selected>Lámpara de sombra (se cuelga de la pared)</option>
+      <option value="lampara">Lámpara de proyección (cilindro calado)</option>
+      <option value="litofania">Litofanía (foto que se ve con luz detrás)</option>
+    </select>
+
+    <label>Forma</label>
+    <select id="shape">
+      {% for s in shapes %}<option value="{{ s }}" {{ 'selected' if s=='circulo' }}>{{ s.replace('_',' ') }}</option>{% endfor %}
+    </select>
+
+    <label>Tamaño (mm): caja, cilindro o litofanía <b id="v_size">100</b></label>
+    <input type="range" id="size" min="40" max="250" value="100">
+
+    <div id="g_wall">
+      <label>Pared (mm) <b id="v_wall">1.6</b></label>
+      <input type="range" id="wall" min="1.0" max="3.5" step="0.2" value="1.6">
+    </div>
+
+    <div id="g_sombra">
+      <h2>Sombra en la pared</h2>
+      <label>Cómo sacar la silueta de la foto</label>
+      <select id="sm_method">
+        <option value="umbral" selected>Umbral (figura oscura sobre fondo claro)</option>
+        <option value="grabcut">GrabCut (foto con fondo, sujeto centrado)</option>
+      </select>
+      <label>Umbral <b id="v_sm_thr">auto</b></label>
+      <input type="range" id="sm_thr" min="0" max="254" step="1" value="0">
+      <label class="chk"><input type="checkbox" id="sm_inv"> Invertir (figura clara sobre fondo oscuro)</label>
+      <p class="hint">Con un PNG de fondo transparente se usa directamente la forma opaca.</p>
+
+      <label>Tamaño de la sombra en la pared (mm) <b id="v_sm_size">300</b></label>
+      <input type="range" id="sm_size" min="100" max="1000" step="10" value="300">
+      <p class="hint">Tiene que ser bastante más grande que la caja, si no la sombra no puede seguir la silueta.</p>
+      <label>Altura de la luz (mm) <b id="v_light_h">50</b></label>
+      <input type="range" id="light_h" min="30" max="120" step="1" value="50">
+      <p class="hint">Más alta = paredes más altas y sombra más grande posible.</p>
+      <label>Posición de la luz en la figura: horizontal <b id="v_sm_dx">0</b> %</label>
+      <input type="range" id="sm_dx" min="-40" max="40" step="1" value="0">
+      <label>Posición de la luz en la figura: vertical <b id="v_sm_dy">0</b> %</label>
+      <input type="range" id="sm_dy" min="-40" max="40" step="1" value="0">
+      <label>Huecos entre brazos y piernas</label>
+      <select id="sm_mode">
+        <option value="envolvente" selected>Rellenar con sombra (envolvente)</option>
+        <option value="visible">Solo lo que se ve desde la luz</option>
+      </select>
+      <label>Diámetro del LED (mm) <b id="v_led_d">20</b></label>
+      <input type="range" id="led_d" min="8" max="40" step="1" value="20">
+      <label>Base contra la pared (mm) <b id="v_plate">3</b></label>
+      <input type="range" id="plate" min="2" max="6" step="0.5" value="3">
+      <label class="chk"><input type="checkbox" id="hang" checked> Agujero para colgar (cerradura)</label>
+    </div>
+
+    <div id="g_lamp" class="hide">
+      <h2>Lámpara</h2>
+      <label>Alto (mm) <b id="v_lamp_h">120</b></label>
+      <input type="range" id="lamp_h" min="50" max="250" step="5" value="120">
+      <label>Base (mm) <b id="v_floor">2</b></label>
+      <input type="range" id="floor" min="1" max="5" step="0.5" value="2">
+      <label>Borde sin dibujo arriba/abajo (mm) <b id="v_rim">6</b></label>
+      <input type="range" id="rim" min="3" max="30" step="1" value="6">
+      <label>Disposición del dibujo</label>
+      <select id="layout">
+        <option value="panoramica" selected>Una sola imagen repartida por las caras</option>
+        <option value="repetida">La misma imagen repetida en cada cara</option>
+      </select>
+      <div id="g_repeats" class="hide">
+        <label>Repeticiones alrededor <b id="v_repeats">auto</b></label>
+        <input type="range" id="repeats" min="0" max="12" step="1" value="0">
+        <p class="hint">“auto” pone un dibujo por cara en los polígonos.</p>
+      </div>
+      <label>Ancho de la imagen (% del contorno) <b id="v_span">auto</b></label>
+      <input type="range" id="span" min="0" max="100" step="5" value="0">
+      <p class="hint" id="natural">“auto” respeta la proporción original de la foto. Más ancho la estira alrededor de la lámpara (la deforma).</p>
+      <label class="chk"><input type="checkbox" id="mirror" checked> Proyección al derecho (espejar)</label>
+      <p class="hint">Visto desde adentro la imagen se invierte; esto la corrige para que la luz proyectada se lea bien (importa con texto).</p>
+    </div>
+
+    <div id="g_litho" class="hide">
+      <h2>Litofanía</h2>
+      <p class="hint">Placa de espesor variable: lo <b>oscuro</b> de la foto queda <b>grueso</b> (deja pasar poca luz) y lo <b>claro</b> queda <b>fino</b> (deja pasar más). Se ve con una luz LED detrás.</p>
+      <label>Espesor en las zonas claras (mm) <b id="v_lt_min">0.8</b></label>
+      <input type="range" id="lt_min" min="0.4" max="1.6" step="0.1" value="0.8">
+      <label>Espesor en las zonas oscuras (mm) <b id="v_lt_max">3.2</b></label>
+      <input type="range" id="lt_max" min="2" max="5" step="0.1" value="3.2">
+      <p class="hint">Con PLA blanco: ~0,8 a 3,2 mm. Con una luz débil, bajá el máximo.</p>
+      <label>Contraste de las sombras (gamma) <b id="v_lt_gamma">1</b></label>
+      <input type="range" id="lt_gamma" min="0.5" max="2" step="0.05" value="1">
+      <label>Suavizado (reduce el ruido de la foto) <b id="v_lt_blur">1</b></label>
+      <input type="range" id="lt_blur" min="0" max="4" step="1" value="1">
+      <label class="chk"><input type="checkbox" id="lt_auto" checked> Autocontraste (usa todo el rango de espesores)</label>
+      <label>Ajuste de la foto</label>
+      <select id="lt_fit">
+        <option value="cubrir" selected>Llenar la forma (recorta los bordes)</option>
+        <option value="entera">Foto entera (con bordes claros)</option>
+      </select>
+      <label>Marco (mm) <b id="v_frame">4</b></label>
+      <input type="range" id="frame" min="1" max="20" step="0.5" value="4">
+      <label>Paso de la malla (mm por píxel) <b id="v_lt_res">0.3</b></label>
+      <input type="range" id="lt_res" min="0.15" max="0.6" step="0.05" value="0.3">
+      <p class="hint">Más chico = más detalle, pero archivo más pesado.</p>
+      <label class="chk"><input type="checkbox" id="lt_mirror"> Espejar (para mirarla desde el lado liso)</label>
+    </div>
+
+    <div id="g_draw" class="hide">
+      <h2>Dibujo</h2>
+      <label>Nivel de detalle <b id="v_detail">60</b></label>
+      <input type="range" id="detail" min="0" max="100" value="60">
+      <label>Suavizado previo <b id="v_blur">2</b></label>
+      <input type="range" id="blur" min="1" max="8" value="2">
+      <label>Grosor mínimo de línea (mm) <b id="v_line">1.0</b></label>
+      <input type="range" id="line" min="0" max="3" step="0.1" value="1.0">
+      <p class="hint">Para imprimir con boquilla de 0,4 mm, 0,8 mm o más.</p>
+    </div>
+
+    <div class="row">
+      <button class="sec" id="b_svg" disabled>SVG</button>
+      <button id="b_stl" disabled>Descargar STL</button>
+    </div>
+  </div>
+
+  <div id="right">
+    <div id="viewer">
+      <div id="empty">Subí una imagen para ver el modelo en 3D<br>(arrastrá para girar, rueda para acercar)</div>
+      <div class="spin" id="spin">calculando…</div>
+      <div id="status"></div>
+    </div>
+    <div class="card" id="shadowcard">
+      <div class="ttl">Sombra en la pared <span>(vista desde el cuarto)</span></div>
+      <canvas id="shadow" width="900" height="560"></canvas>
+      <p class="hint"><i class="sw dash"></i> silueta pedida &nbsp; <i class="sw dark"></i> sombra que da la lámpara &nbsp; <i class="sw box"></i> la caja</p>
+    </div>
+    <div class="card hide" id="lithocard">
+      <div class="ttl">Así se vería con luz detrás <span>(simulación aproximada, vista desde el lado con relieve)</span></div>
+      <img id="lithoimg" alt="" style="width:100%;max-height:560px;object-fit:contain;border-radius:8px;background:#15171b;display:block">
+      <p class="hint">Imprimila con capa de 0,1 mm o menos, relleno 100 % y filamento blanco o natural. Luz LED fría detrás (el PLA se ablanda con el calor).</p>
+    </div>
+  </div>
+</main>
+
+<script type="module">
+import * as THREE from "three";
+import { STLLoader } from "three/addons/loaders/STLLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const ids = ["tipo","shape","size","frame","lamp_h","wall","floor","rim","layout","span","repeats","mirror","detail","blur","line",
+  "sm_method","sm_thr","sm_inv","sm_size","sm_dx","sm_dy","sm_mode","light_h","led_d","plate","hang",
+  "lt_min","lt_max","lt_gamma","lt_blur","lt_res","lt_fit","lt_auto","lt_mirror"];
+const $ = id => document.getElementById(id);
+
+// ---------------------------------------------------------------- visor 3D
+const host = $("viewer");
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+host.insertBefore(renderer.domElement, host.firstChild);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 0.5, 5000);
+camera.up.set(0, 0, 1);
+camera.position.set(160, -220, 150);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = false;
+controls.addEventListener("change", draw);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.1));
+const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(120, -160, 220); scene.add(key);
+const rim = new THREE.DirectionalLight(0xffd9a0, 1.0); rim.position.set(-150, 140, 80); scene.add(rim);
+const grid = new THREE.GridHelper(400, 40, 0x555a66, 0x2c3038); grid.rotation.x = Math.PI / 2; scene.add(grid);
+const mat = new THREE.MeshStandardMaterial({ color: 0xf2e6d0, roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide });
+let mesh = null, framed = false;
+
+function resize() {
+  const w = host.clientWidth, h = host.clientHeight;
+  renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); draw();
+}
+new ResizeObserver(resize).observe(host);
+function draw() { renderer.render(scene, camera); }
+
+function showSTL(buf, az) {
+  const geo = new STLLoader().parse(buf);
+  geo.computeVertexNormals();
+  geo.computeBoundingBox();
+  const bb = geo.boundingBox, size = bb.getSize(new THREE.Vector3()), c = bb.getCenter(new THREE.Vector3());
+  if (mesh) { scene.remove(mesh); mesh.geometry.dispose(); }
+  mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(-c.x, -c.y, -bb.min.z);
+  scene.add(mesh);
+  if (!framed) {
+    const d = Math.max(size.x, size.y, size.z) * 2.1;
+    controls.target.set(0, 0, size.z / 2);
+    // si el dibujo está en una cara concreta, la cámara arranca mirándola (algo de costado)
+    const a = (az == null) ? -0.9 : (az - 20) * Math.PI / 180;
+    camera.position.set(d * 1.2 * Math.cos(a), d * 1.2 * Math.sin(a), d * 0.6 + size.z / 2);
+    controls.update(); framed = true;
+  }
+  draw();
+}
+
+// ---------------------------------------------------------------- estado
+let timer = null, ctrl = null, lastBlob = null, lastKey = "";
+
+function formData() {
+  const fd = new FormData();
+  fd.append("image", $("image").files[0]);
+  ids.forEach(i => fd.append(i, $(i).type === "checkbox" ? ($(i).checked ? "1" : "0") : $(i).value));
+  return fd;
+}
+function setStatus(html, cls) { const s = $("status"); s.className = cls || ""; s.innerHTML = html; }
+
+async function compute() {
+  if (!$("image").files[0]) return;
+  if (ctrl) ctrl.abort();
+  ctrl = new AbortController();
+  $("spin").classList.add("on");
+  $("empty").classList.add("hide");
+  const sombra = $("tipo").value === "sombra", litho = $("tipo").value === "litofania";
+  if (sombra) {
+    // vista previa rápida de la sombra (no espera al 3D)
+    fetch("/api/shadow", { method: "POST", body: formData(), signal: ctrl.signal })
+      .then(r => r.json()).then(d => { if (!d.error) drawShadow(d); }).catch(() => {});
+  }
+  if (litho) {
+    // simulación a contraluz
+    fetch("/api/litho", { method: "POST", body: formData(), signal: ctrl.signal })
+      .then(r => r.ok ? r.blob() : null).then(b => {
+        if (!b) return;
+        const old = $("lithoimg").src; $("lithoimg").src = URL.createObjectURL(b);
+        if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+      }).catch(() => {});
+  }
+  try {
+    const r = await fetch("/api/stl", { method: "POST", body: formData(), signal: ctrl.signal });
+    if (!r.ok) {
+      setStatus((await r.json()).error || "Error", "err");
+      $("b_stl").disabled = true; $("b_svg").disabled = true;
+    } else {
+      const st = JSON.parse(r.headers.get("X-Stats") || "{}");
+      const buf = await r.arrayBuffer();
+      lastBlob = new Blob([buf], { type: "model/stl" });
+      showSTL(buf, st.art_az);
+      const ok = st.watertight;
+      let warn = "";
+      if (sombra) {
+        if (st.clipped_pct > 5) warn += "<br>⚠ En el " + st.clipped_pct + " % del contorno la silueta es más chica que la caja, ahí la sombra sale más gorda: agrandá la sombra o achicá la caja.";
+        if (st.capped_pct > 3) warn += "<br>⚠ El " + st.capped_pct + " % del contorno pide una sombra de más de " + st.max_shadow + " mm: subí la altura de la luz o achicá la sombra.";
+        if (st.hang === false && $("hang").checked) warn += "<br>⚠ No entra el agujero para colgar con este tamaño de caja.";
+      }
+      setStatus((ok ? "<b>✓ Malla cerrada</b>" : "⚠ Malla con aristas abiertas (revisá en el slicer)") +
+        " · " + (st.dims || []).join(" × ") + " mm · " + Math.round((st.tris || 0) / 1000) + "k triángulos" + warn, ok ? "ok" : "");
+      $("b_stl").disabled = false; $("b_svg").disabled = false;
+      if (litho) {
+        setStatus((ok ? "<b>✓ Malla cerrada</b>" : "⚠ Malla con aristas abiertas") + " · " + (st.dims || []).join(" × ") +
+          " mm · espesor " + st.t_min + " a " + st.t_max + " mm · " + Math.round((st.tris || 0) / 1000) + "k triángulos", ok ? "ok" : "");
+      }
+      if (st.natural_span) {
+        $("natural").textContent = "Sin deformar, la imagen ocupa ≈ " + st.natural_span +
+          " % del ancho disponible. “auto” la deja así; más ancho la estira alrededor de la lámpara.";
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") setStatus("Error de red", "err");
+  }
+  $("spin").classList.remove("on");
+}
+function schedule() { clearTimeout(timer); timer = setTimeout(compute, 650); }
+
+// sombra que dará la lámpara: pared iluminada, silueta pedida (punteada) y sombra lograda (oscura)
+function drawShadow(d) {
+  const cv = $("shadow"), c = cv.getContext("2d"), W = cv.width, H = cv.height;
+  const pts = [...d.achieved, ...d.box, ...d.target.flat()];
+  let ex = 1, ey = 1;
+  pts.forEach(([x, y]) => { ex = Math.max(ex, Math.abs(x)); ey = Math.max(ey, Math.abs(y)); });
+  const sc = Math.min(W / 2 / ex, H / 2 / ey) * 0.94;
+  const X = x => W / 2 + x * sc, Y = y => H / 2 - y * sc;
+  const path = ring => { c.beginPath(); ring.forEach(([x, y], i) => i ? c.lineTo(X(x), Y(y)) : c.moveTo(X(x), Y(y))); c.closePath(); };
+  const g = c.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.hypot(W, H) * 0.5);
+  g.addColorStop(0, "#fff6dc"); g.addColorStop(0.55, "#cdbf99"); g.addColorStop(1, "#5d5442");
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  path(d.achieved); c.fillStyle = "rgba(14,14,20,0.94)"; c.fill();
+  c.setLineDash([9, 6]); c.lineWidth = 2; c.strokeStyle = "#ff5a5a";
+  d.target.forEach(r => { path(r); c.stroke(); });
+  c.setLineDash([]);
+  path(d.box); c.fillStyle = "#3b3f49"; c.fill(); c.lineWidth = 2; c.strokeStyle = "#ffb84d"; c.stroke();
+  c.beginPath(); c.arc(W / 2, H / 2, 5, 0, 2 * Math.PI); c.fillStyle = "#fff"; c.fill();
+}
+
+function syncUI() {
+  const tipo = $("tipo").value, lamp = tipo === "lampara", litho = tipo === "litofania", sombra = tipo === "sombra";
+  $("g_lamp").classList.toggle("hide", !lamp);
+  $("g_litho").classList.toggle("hide", !litho);
+  $("g_sombra").classList.toggle("hide", !sombra);
+  $("g_draw").classList.toggle("hide", !lamp);
+  $("g_wall").classList.toggle("hide", litho);
+  $("shadowcard").classList.toggle("hide", !sombra);
+  $("lithocard").classList.toggle("hide", !litho);
+  $("b_svg").classList.toggle("hide", litho);
+  $("v_sm_thr").textContent = $("sm_thr").value === "0" ? "auto" : $("sm_thr").value;
+  $("g_repeats").classList.toggle("hide", $("layout").value !== "repetida");
+  $("v_repeats").textContent = $("repeats").value === "0" ? "auto" : $("repeats").value;
+  $("v_span").textContent = $("span").value === "0" ? "auto" : $("span").value + " %";
+}
+
+ids.forEach(i => $(i).addEventListener("input", () => {
+  const v = $("v_" + i); if (v && i !== "repeats" && i !== "span" && i !== "sm_thr") v.textContent = $(i).value;
+  if (i === "tipo" || i === "shape" || i === "layout") framed = false;
+  syncUI(); schedule();
+}));
+$("image").addEventListener("change", () => { framed = false; schedule(); });
+
+$("b_stl").onclick = () => {
+  if (!lastBlob) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(lastBlob);
+  a.download = ({ lampara: "lampara_", litofania: "litofania_", sombra: "sombra_" }[$("tipo").value]) + $("shape").value + ".stl";
+  a.click();
+};
+$("b_svg").onclick = async e => {
+  e.target.disabled = true;
+  try {
+    const r = await fetch("/api/svg", { method: "POST", body: formData() });
+    if (!r.ok) { setStatus((await r.json()).error, "err"); }
+    else { const a = document.createElement("a"); a.href = URL.createObjectURL(await r.blob()); a.download = $("tipo").value === "sombra" ? "silueta.svg" : "lineart.svg"; a.click(); }
+  } catch (err) { setStatus("Error de red", "err"); }
+  e.target.disabled = false;
+};
+syncUI(); resize();
+</script>
+</body>
+</html>

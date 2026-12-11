@@ -1,0 +1,934 @@
+import io
+import json
+import math
+
+import cv2
+import manifold3d as m3d
+import numpy as np
+import shapely
+import trimesh
+from flask import Flask, jsonify, render_template, request, Response
+from shapely.affinity import scale as sh_scale, translate
+from shapely.geometry import Polygon, MultiPolygon, LineString, box, Point
+from shapely.geometry.polygon import orient
+from shapely.ops import unary_union, nearest_points, polylabel
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
+
+SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
+# repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
+AUTO_REPEATS = {"cuadrado": 4, "circulo": 3, "hexagono": 6, "triangulo": 3,
+                "corazon": 2, "estrella": 5, "rect_redondeado": 2}
+SHARP_DEG = 25.0  # esquinas más cerradas que esto no llevan dibujo cerca
+OV = 0.6          # cuánto sobresale el cortador por fuera de la pared (mm)
+
+
+# ================================================================ utilidades
+def polys_of(geom):
+    if geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom]
+    return [g for g in getattr(geom, "geoms", []) if isinstance(g, Polygon) and not g.is_empty]
+
+
+def clean(geom):
+    """Redondea a 1 micra (evita vértices casi duplicados) y repara."""
+    if geom.is_empty:
+        return geom
+    return shapely.set_precision(geom, 0.001).buffer(0)
+
+
+def to_man(mesh: trimesh.Trimesh) -> m3d.Manifold:
+    m = mesh.copy()
+    m.merge_vertices()
+    return m3d.Manifold(m3d.Mesh(
+        vert_properties=np.asarray(m.vertices, np.float32),
+        tri_verts=np.asarray(m.faces, np.uint32)))
+
+
+def from_man(man: m3d.Manifold) -> trimesh.Trimesh:
+    o = man.to_mesh()
+    mesh = trimesh.Trimesh(np.asarray(o.vert_properties)[:, :3].astype(np.float64),
+                           np.asarray(o.tri_verts), process=True)
+    mesh.merge_vertices()
+    return mesh
+
+
+def extrude(geom, height, z0=0.0):
+    """Extruye una geometría shapely (Polygon/MultiPolygon) -> trimesh (puede ser vacío)."""
+    meshes = []
+    for pg in polys_of(clean(geom)):
+        if pg.area < 0.01:
+            continue
+        m = trimesh.creation.extrude_polygon(pg, height)
+        if z0:
+            m.apply_translation([0, 0, z0])
+        meshes.append(m)
+    if not meshes:
+        raise ValueError("No quedó geometría. Revisá detalle, marco o tamaño.")
+    m = trimesh.util.concatenate(meshes)
+    m.merge_vertices()
+    return m
+
+
+# ================================================================ formas
+def make_shape(name: str, size: float) -> Polygon:
+    """Contorno exterior centrado en (0,0), cabe en un cuadrado de `size` mm."""
+    r = size / 2
+    if name == "cuadrado":
+        return box(-r, -r, r, r)
+    if name == "circulo":
+        return Point(0, 0).buffer(r, 64)  # 256 lados
+    if name == "hexagono":
+        return Polygon([(r * math.cos(math.radians(60 * i)), r * math.sin(math.radians(60 * i))) for i in range(6)])
+    if name == "triangulo":
+        return Polygon([(r * math.cos(math.radians(90 + 120 * i)), r * math.sin(math.radians(90 + 120 * i))) for i in range(3)])
+    if name == "estrella":
+        pts = []
+        for i in range(10):
+            rad = r if i % 2 == 0 else r * 0.45
+            a = math.radians(90 + 36 * i)
+            pts.append((rad * math.cos(a), rad * math.sin(a)))
+        return Polygon(pts)
+    if name == "corazon":
+        t = np.linspace(0, 2 * math.pi, 120, endpoint=False)
+        x = 16 * np.sin(t) ** 3
+        y = 13 * np.cos(t) - 5 * np.cos(2 * t) - 2 * np.cos(3 * t) - np.cos(4 * t)
+        poly = Polygon(np.column_stack([x, y]))
+        minx, miny, maxx, maxy = poly.bounds
+        k = size / max(maxx - minx, maxy - miny)
+        poly = sh_scale(poly, k, k, origin=(0, 0))
+        # la fórmula del corazón termina en una punta de ~6°: imposible de imprimir y la
+        # pared queda demasiado fina. Se redondea (apertura morfológica, conserva la hendidura).
+        poly = poly.buffer(-3.0, quad_segs=8).buffer(3.0, quad_segs=8)
+        minx, miny, maxx, maxy = poly.bounds
+        return translate(poly, -(minx + maxx) / 2, -(miny + maxy) / 2)
+    if name == "rect_redondeado":
+        return box(-r, -r * 0.7, r, r * 0.7).buffer(-r * 0.15).buffer(r * 0.15, 8)
+    raise ValueError("forma desconocida")
+
+
+# ================================================================ imagen -> dibujo
+def lineart_mask(data: bytes, detail: float, blur: int, max_px: int = 1000):
+    arr = np.frombuffer(data, np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise ValueError("No pude leer la imagen")
+    h, w = img.shape
+    scale = max_px / max(h, w)
+    if scale < 1:
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    img = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(img)
+
+    # Difference of Gaussians: líneas más continuas que Canny
+    k = max(1, blur) * 2 + 1
+    g1 = cv2.GaussianBlur(img, (k, k), 0).astype(np.float32)
+    g2 = cv2.GaussianBlur(img, (k * 3 | 1, k * 3 | 1), 0).astype(np.float32)
+    thr = np.interp(detail, [0, 100], [8.0, 0.6])
+    lines = ((g1 - g2) < -thr).astype(np.uint8) * 255
+
+    lines = cv2.morphologyEx(lines, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(lines, 8)
+    keep = np.zeros(n, bool)
+    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= 25
+    return (keep[labels].astype(np.uint8)) * 255
+
+
+def mask_to_geometry(mask: np.ndarray, size_mm: float, simplify_mm: float):
+    """Máscara -> shapely en mm, centrada en (0,0), Y hacia arriba, lado mayor = size_mm."""
+    h, w = mask.shape
+    padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    contours, hier = cv2.findContours(padded, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if hier is None:
+        return Polygon()
+    hier = hier[0]
+    px = size_mm / max(h, w)
+
+    def conv(c):
+        return [((p[0][0] - 1 - w / 2) * px, -(p[0][1] - 1 - h / 2) * px) for p in c]
+
+    out = []
+    for i, c in enumerate(contours):
+        if hier[i][3] != -1 or len(c) < 4:
+            continue
+        holes, child = [], hier[i][2]
+        while child != -1:
+            if len(contours[child]) >= 4:
+                holes.append(conv(contours[child]))
+            child = hier[child][0]
+        pg = Polygon(conv(c), holes)
+        if not pg.is_valid:
+            pg = pg.buffer(0)
+        if not pg.is_empty:
+            out.append(pg)
+    geom = unary_union(out) if out else Polygon()
+    if simplify_mm > 0 and not geom.is_empty:
+        geom = geom.simplify(simplify_mm).buffer(0)
+    return geom
+
+
+def fill_small_islands(geom, min_area):
+    """Las islas de material más chicas que min_area (mm²) se rellenan de dibujo."""
+    out = []
+    for pg in polys_of(geom):
+        holes = [r for r in pg.interiors if Polygon(r).area >= min_area]
+        out.append(Polygon(pg.exterior, holes))
+    return unary_union(out) if out else Polygon()
+
+
+def add_bridges(geom, width):
+    """Plantilla (stencil): une cada isla de material (el centro de una "O") con el material
+    exterior mediante un puente, para que nada quede flotando."""
+    cuts = []
+    for pg in polys_of(geom):
+        ext = LineString(pg.exterior.coords)
+        for ring in pg.interiors:
+            p1, p2 = nearest_points(LineString(ring.coords), ext)
+            v = np.array([p2.x - p1.x, p2.y - p1.y])
+            n = float(np.hypot(*v))
+            if n < 1e-9:
+                continue
+            u = v / n
+            e = 0.4
+            a = (p1.x - u[0] * e, p1.y - u[1] * e)
+            b = (p2.x + u[0] * e, p2.y + u[1] * e)
+            cuts.append(LineString([a, b]).buffer(width / 2, cap_style=2))
+    if not cuts:
+        return geom
+    return geom.difference(unary_union(cuts))
+
+
+def prepare_art(art, line_mm, bridge_mm=1.0):
+    """Limpia el dibujo para imprimirlo: sin motas, ancho mínimo de línea, islas puenteadas."""
+    if art.is_empty:
+        raise ValueError("No se detectaron líneas. Subí el nivel de detalle o probá otra imagen.")
+    art = unary_union([pg for pg in polys_of(art) if pg.area >= 0.3])
+    if art.is_empty:
+        raise ValueError("No se detectaron líneas. Subí el nivel de detalle o probá otra imagen.")
+    if line_mm > 0:
+        art = art.buffer(line_mm / 2, quad_segs=3).simplify(0.03)
+    art = fill_small_islands(art, 1.5)
+    art = add_bridges(art, bridge_mm)
+    return clean(art)
+
+
+# ================================================================ litofanía
+#
+# Una litofanía es una placa de espesor variable: con luz detrás, el plástico blanco deja pasar
+# menos luz cuanto más grueso es. Zonas oscuras de la foto = gruesas, zonas claras = finas.
+#       espesor = t_min + (1 - brillo) * (t_max - t_min)
+
+def litho_brightness(data, p, w_mm, h_mm, nx, ny):
+    """Foto -> matriz de brillo 0..1 de ny x nx muestras que cubren w_mm x h_mm (fila 0 = arriba)."""
+    raw = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        raise ValueError("No pude leer la imagen")
+    if raw.dtype == np.uint16:
+        raw = (raw // 257).astype(np.uint8)
+    alpha = None
+    if raw.ndim == 2:
+        gray = raw.astype(np.float32)
+    else:
+        if raw.shape[2] == 4:
+            alpha = raw[..., 3].astype(np.float32) / 255.0
+        gray = cv2.cvtColor(np.ascontiguousarray(raw[..., :3]), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if alpha is not None:
+        gray = gray * alpha + 255.0 * (1 - alpha)  # lo transparente cuenta como blanco
+
+    h, w = gray.shape
+    ar = w_mm / h_mm
+    if p["lt_fit"] == "cubrir":  # recorta el centro de la foto a la proporción de la forma
+        if w / h > ar:
+            nw = int(round(h * ar)); x0 = (w - nw) // 2; gray = gray[:, x0:x0 + nw]
+        else:
+            nh = int(round(w / ar)); y0 = (h - nh) // 2; gray = gray[y0:y0 + nh, :]
+    else:                        # foto entera, con bordes blancos (finos) si no coincide la proporción
+        if w / h > ar:
+            nh = int(round(w / ar)); pad = nh - h
+            gray = cv2.copyMakeBorder(gray, pad // 2, pad - pad // 2, 0, 0, cv2.BORDER_CONSTANT, value=255)
+        else:
+            nw = int(round(h * ar)); pad = nw - w
+            gray = cv2.copyMakeBorder(gray, 0, 0, pad // 2, pad - pad // 2, cv2.BORDER_CONSTANT, value=255)
+    interp = cv2.INTER_AREA if gray.shape[1] > nx else cv2.INTER_LINEAR
+    g = cv2.resize(gray, (nx, ny), interpolation=interp)
+    if p["lt_blur"] > 0:
+        k = 2 * p["lt_blur"] + 1
+        g = cv2.GaussianBlur(g, (k, k), 0)
+    if p["lt_auto"]:  # estira el contraste: usa todo el rango de espesores
+        lo, hi = np.percentile(g, [1, 99])
+        v = np.clip((g - lo) / max(hi - lo, 1.0), 0, 1)
+    else:
+        v = g / 255.0
+    v = v ** p["lt_gamma"]
+    if p["lt_mirror"]:
+        v = v[:, ::-1]
+    return np.ascontiguousarray(v, dtype=np.float64)
+
+
+def litho_field(data, p, pitch):
+    """Espesores (mm) de la zona de relieve y su caja (x0, y0, x1, y1). La foto llena esa caja."""
+    shape = make_shape(p["shape"], p["size"])
+    inner = shape.buffer(-p["frame"], join_style=2)
+    if inner.is_empty or not isinstance(inner, Polygon):
+        raise ValueError("El marco es demasiado grande para este tamaño.")
+    x0, y0, x1, y1 = inner.bounds
+    w, h = x1 - x0, y1 - y0
+    nx, ny = int(round(w / pitch)) + 1, int(round(h / pitch)) + 1
+    if nx * ny > 420_000:
+        raise ValueError("Demasiados puntos: subí el paso (mm por píxel) o achicá el tamaño.")
+    v = litho_brightness(data, p, w, h, nx, ny)
+    t = p["lt_min"] + (1.0 - v) * (p["lt_max"] - p["lt_min"])
+    return t, (x0, y0, x1, y1), shape, inner
+
+
+def heightfield_mesh(t, x0, y0, x1, y1):
+    """Sólido cerrado: base plana en z=0 y cara superior con el espesor t (fila 0 = y1)."""
+    ny, nx = t.shape
+    X, Y = np.meshgrid(np.linspace(x0, x1, nx), np.linspace(y1, y0, ny))
+    n = nx * ny
+    idx = np.arange(n).reshape(ny, nx)
+    # contorno de la rejilla, una vuelta completa sin repetir esquinas
+    per = np.concatenate([idx[0, :], idx[1:, -1], idx[-1, -2::-1], idx[-2:0:-1, 0]])
+    P = len(per)
+    top_v = np.column_stack([X.ravel(), Y.ravel(), t.ravel()])
+    bot_v = top_v[per].copy()
+    bot_v[:, 2] = 0.0                                    # copia del contorno, apoyada en z=0
+    center = np.array([[(x0 + x1) / 2, (y0 + y1) / 2, 0.0]])
+    V = np.vstack([top_v, bot_v, center])
+    q = np.arange(P)
+    q1 = (q + 1) % P
+    Tq, Tq1, Bq, Bq1 = per[q], per[q1], n + q, n + q1
+
+    a, b, c, d = idx[:-1, :-1].ravel(), idx[:-1, 1:].ravel(), idx[1:, 1:].ravel(), idx[1:, :-1].ravel()
+    top = np.concatenate([np.stack([a, d, c], 1), np.stack([a, c, b], 1)])
+    walls = np.concatenate([np.stack([Tq, Tq1, Bq1], 1), np.stack([Tq, Bq1, Bq], 1)])  # tira entre borde y su copia
+    floor = np.stack([np.full(P, n + P), Bq, Bq1], 1)                                  # abanico desde el centro
+
+    def nrm(F):
+        return np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+
+    def orient(F, ref):  # da vuelta los triángulos cuya normal no apunta hacia `ref` (una fila por triángulo)
+        F = F.copy()
+        flip = np.einsum("ij,ij->i", nrm(F), ref) < 0
+        F[flip] = F[flip][:, ::-1]
+        return F
+
+    up = np.tile([0.0, 0.0, 1.0], (len(top), 1))
+    down = np.tile([0.0, 0.0, -1.0], (len(floor), 1))
+    cen = V[walls].mean(1)
+    outward = np.column_stack([cen[:, 0] - center[0, 0], cen[:, 1] - center[0, 1], np.zeros(len(walls))])
+    faces = np.vstack([orient(top, up), orient(floor, down), orient(walls, outward)])
+    return trimesh.Trimesh(V, faces, process=False)
+
+
+def build_litho(data, p):
+    t, (x0, y0, x1, y1), shape, inner = litho_field(data, p, p["lt_res"])
+    # rejilla extendida una celda con el espesor del borde: evita huecos al recortar a la forma
+    te = np.pad(t, 1, mode="edge")
+    dx, dy = (x1 - x0) / (t.shape[1] - 1), (y1 - y0) / (t.shape[0] - 1)
+    hf = to_man(heightfield_mesh(te, x0 - dx, y0 - dy, x1 + dx, y1 + dy))
+    tmax = float(p["lt_max"])
+    clip = to_man(extrude(inner.buffer(0.05, join_style=2), tmax + 2.0, z0=-1.0))
+    relief = hf ^ clip  # intersección: la placa recortada a la forma
+    ring = shape.difference(inner)
+    mesh = from_man(relief + to_man(extrude(ring, tmax))) if not ring.is_empty else from_man(relief)
+    info = dict(t_min=round(float(t.min()), 2), t_max=round(float(t.max()), 2), px=int(t.size))
+    return mesh, None, info
+
+
+def litho_preview_png(data, p):
+    """Simulación aproximada: la litofanía con una luz LED detrás, vista desde el lado con relieve."""
+    shape = make_shape(p["shape"], p["size"])
+    minx, miny, maxx, maxy = shape.bounds
+    s = 640.0 / max(maxx - minx, maxy - miny)  # píxeles por mm
+    t, (x0, y0, x1, y1), shape, inner = litho_field(data, p, 1.0 / s)
+    k = math.log(1 / 0.06) / (p["lt_max"] - p["lt_min"])  # el más grueso deja pasar ~6 %
+    light = np.exp(-k * (t - p["lt_min"]))
+    W, H = int(round((maxx - minx) * s)) + 1, int(round((maxy - miny) * s)) + 1
+
+    def px(pts):
+        return np.round(np.column_stack([(pts[:, 0] - minx) * s, (maxy - pts[:, 1]) * s])).astype(np.int32)
+
+    warm = np.array([200, 232, 255], np.float32)  # BGR: luz cálida
+    img = np.zeros((H, W, 3), np.uint8)
+    img[:] = (28, 24, 22)
+    shape_mask = np.zeros((H, W), np.uint8)
+    cv2.fillPoly(shape_mask, [px(np.asarray(shape.exterior.coords))], 255)
+    frame_col = (warm * np.exp(-k * (p["lt_max"] - p["lt_min"]))).astype(np.uint8)
+    img[shape_mask > 0] = frame_col
+    # zona de relieve
+    ox, oy = int(round((x0 - minx) * s)), int(round((maxy - y1) * s))
+    ph, pw = light.shape
+    ph, pw = min(ph, H - oy), min(pw, W - ox)
+    rel = (light[:ph, :pw, None] * warm[None, None, :]).clip(0, 255).astype(np.uint8)
+    inner_mask = np.zeros((H, W), np.uint8)
+    cv2.fillPoly(inner_mask, [px(np.asarray(inner.exterior.coords))], 255)
+    region = np.zeros((H, W), bool)
+    region[oy:oy + ph, ox:ox + pw] = True
+    full = np.zeros_like(img)
+    full[oy:oy + ph, ox:ox + pw] = rel
+    sel = (inner_mask > 0) & region
+    img[sel] = full[sel]
+    ok, png = cv2.imencode(".png", img)
+    return png.tobytes()
+
+
+# ================================================================ lámpara de proyección
+def perimeter_panels(shape: Polygon):
+    """Descompone el contorno en tramos rectos (caras). Devuelve (tramos, perímetro)."""
+    shape = orient(shape, 1.0)  # antihorario
+    pts = [np.array(c) for c in list(shape.exterior.coords)[:-1]]
+    n = len(pts)
+    panels, s = [], 0.0
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        d = b - a
+        L = float(np.hypot(*d))
+        if L < 1e-6:
+            continue
+        d = d / L
+        panels.append(dict(a=a, d=d, n=np.array([d[1], -d[0]]), s0=s, s1=s + L, L=L))
+        s += L
+    m = len(panels)
+    for i, pn in enumerate(panels):
+        prev, nxt = panels[i - 1], panels[(i + 1) % m]
+        # giro con signo: > 0 esquina convexa (contorno antihorario), < 0 hendidura cóncava
+        pn["turn0"] = math.degrees(math.atan2(prev["d"][0] * pn["d"][1] - prev["d"][1] * pn["d"][0],
+                                              float(prev["d"] @ pn["d"])))
+        pn["turn1"] = math.degrees(math.atan2(pn["d"][0] * nxt["d"][1] - pn["d"][1] * nxt["d"][0],
+                                              float(pn["d"] @ nxt["d"])))
+    return panels, s
+
+
+def corner_margin(turn, t, ov, base):
+    """Distancia (mm) a cada lado de una esquina donde no se talla el dibujo.
+    El cortador penetra t+2*ov desde afuera; en una esquina muy cerrada atravesaría la cara
+    opuesta, así que el margen crece cuanto más aguda es. 0 = esquina suave (se talla igual)."""
+    a = abs(turn)
+    if a <= SHARP_DEG:
+        return 0.0
+    half = math.radians((180 - a) / 2)
+    need = (2 * t + ov + 0.4) if turn > 0 else (ov + 0.4)
+    return max(base, need / (2 * math.tan(half)))
+
+
+def make_projection(panels, P):
+    """Tabla ángulo -> posición en el contorno para una luz en el centro (0,0).
+    Devuelve (R0, delta, s, r): centrada en el punto medio de la cara que contiene s=P/2;
+    R0 = distancia del centro a ese punto; para cada ángulo relativo `delta` (rad),
+    s = posición sobre el contorno (continua, sin saltos) y r = distancia centro-pared."""
+    target = P / 2 - 1e-6
+    pc = next(pn for pn in panels if pn["s0"] <= target < pn["s1"])
+    pm = pc["a"] + pc["d"] * pc["L"] / 2
+    phi_c, R0 = math.atan2(pm[1], pm[0]), float(np.hypot(*pm))
+    delta = np.linspace(-math.pi, math.pi, 4001)
+    ang = phi_c + delta
+    D = np.stack([np.cos(ang), np.sin(ang)], 1)[:, None, :]            # (n,1,2)
+    A = np.array([pn["a"] for pn in panels])[None]                       # (1,m,2)
+    E = np.array([pn["d"] for pn in panels])[None]
+    L = np.array([pn["L"] for pn in panels])[None]
+    S0 = np.array([pn["s0"] for pn in panels])
+
+    def cr(u, v):
+        return u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+
+    den = cr(D, E)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lam = cr(A, E) / den
+        u = cr(A, D) / den
+    ok = (np.abs(den) > 1e-12) & (lam > 0) & (u >= -1e-9) & (u <= L + 1e-9)
+    lam = np.where(ok, lam, np.inf)
+    j = lam.argmin(1)
+    rows = np.arange(len(delta))
+    r = lam[rows, j]
+    s_raw = S0[j] + u[rows, j]
+    if not np.isfinite(r).all():
+        raise ValueError("La luz central queda fuera de la forma.")
+    s = np.unwrap(s_raw, period=P)
+    mid = len(delta) // 2
+    s += s_raw[mid] - s[mid]  # ancla: en delta=0 coincide con la posición real
+    return R0, delta, s, r, phi_c
+
+
+def project_panoramic(art_cell, proj, zmid):
+    """Lleva el dibujo plano (x en mm sobre el radio R0, y en mm) al contorno desplegado (s, z)
+    siguiendo los rayos de una luz central: cada punto va donde su rayo cruza la pared."""
+    R0, delta, s, r, _ = proj
+    art_cell = shapely.segmentize(art_cell, 1.0)
+
+    def f(c):
+        d = np.clip(c[:, 0] / R0, -math.pi, math.pi)
+        return np.column_stack([np.interp(d, delta, s),
+                                zmid + c[:, 1] * np.interp(d, delta, r) / R0])
+
+    return clean(shapely.transform(art_cell, f).buffer(0))
+
+
+def lamp_cell_art(data, p, avail_w, cell_h):
+    """Dibujo preparado para una celda de hasta avail_w x cell_h mm, centrado en (0,0).
+    Devuelve (geometría, % del ancho disponible que ocupa sin deformar)."""
+    mask = lineart_mask(data, p["detail"], p["blur"], max_px=800)
+    h, w = mask.shape
+    natural = cell_h * w / h  # ancho (mm) a alto completo, sin deformar
+    if p["span"] > 0:
+        # el usuario fija el ancho: la imagen se estira (o se achata) a ese ancho
+        sx, sy = avail_w * p["span"] / 100 / w, cell_h / h
+    else:
+        sx = sy = min(avail_w / w, cell_h / h)  # conserva proporción
+    art = mask_to_geometry(mask, float(max(h, w)), 0.1 / max(sx, sy))  # 1 px = 1 unidad
+    art = sh_scale(art, sx, sy, origin=(0, 0))
+    art = prepare_art(art, p["line"])
+    if p["mirror"]:
+        # visto desde adentro (luz) la imagen se invierte; la espejamos para que
+        # la proyección se lea al derecho
+        art = sh_scale(art, -1, 1, origin=(0, 0))
+    return art, int(round(min(natural / avail_w * 100, 999)))
+
+
+def build_lamp(data, p):
+    t, H, fl, rim = p["wall"], p["lamp_h"], p["floor"], p["rim"]
+    ov = OV
+    shape = orient(make_shape(p["shape"], p["size"]), 1.0)
+    panels, P = perimeter_panels(shape)
+    pano = p["layout"] == "panoramica"
+    N = 1 if pano else (p["repeats"] or AUTO_REPEATS[p["shape"]])
+    margin = 2.5 * t + 1.0  # distancia mínima del dibujo a una esquina marcada
+    zlo, zhi = fl + rim, H - rim
+    if zhi - zlo < 15:
+        raise ValueError("Lámpara muy baja para el dibujo: subí el alto o bajá el borde.")
+    avail_w, cell_h = P / N - 2 * margin, zhi - zlo
+    zmid = (zlo + zhi) / 2
+    proj = None
+    if pano:
+        # luz en el centro: el dibujo se reparte por ÁNGULO (no por largo de cara), así no se
+        # estira hacia las esquinas. El alto se reduce donde la pared queda más lejos de la luz.
+        proj = make_projection(panels, P)
+        R0, _, _, r, _ = proj
+        avail_w = min(P, 2 * math.pi * R0) - 2 * margin
+        cell_h = cell_h * R0 / float(r.max())
+    if avail_w < 10:
+        raise ValueError("Demasiadas repeticiones para este tamaño.")
+
+    art_cell, natural_span = lamp_cell_art(data, p, avail_w, cell_h)
+    if pano:
+        # una sola imagen, empalmada en la costura del contorno (s=0 / s=P) por si la cruza
+        base_art = project_panoramic(art_cell, proj, zmid)
+        art = unary_union([translate(base_art, k * P, 0) for k in (-1, 0, 1)])
+    else:
+        art = unary_union([translate(art_cell, (i + 0.5) * P / N, zmid) for i in range(N)])
+
+    inner = shape.buffer(-t, join_style=2)
+    if inner.is_empty or not isinstance(inner, Polygon):
+        raise ValueError("La pared es demasiado gruesa para este tamaño.")
+    ring = shape.difference(inner)
+    base = to_man(extrude(ring, H)) + to_man(extrude(shape, fl))
+
+    depth = t + 2 * ov
+    ext = 0.15  # solape entre tramos suaves para no dejar rebabas
+    cutters = []
+    for pn in panels:
+        m0 = corner_margin(pn["turn0"], t, ov, margin)
+        m1 = corner_margin(pn["turn1"], t, ov, margin)
+        lo = pn["s0"] + (m0 if m0 else -ext)
+        hi = pn["s1"] - (m1 if m1 else -ext)
+        if hi - lo < 0.5:
+            continue
+        piece = art.intersection(box(lo, zlo, hi, zhi))
+        if piece.is_empty:
+            continue
+        piece = translate(piece, -pn["s0"], 0)
+        # sistema local del tramo: x -> a lo largo, y -> arriba (z), z -> normal exterior
+        T = np.eye(4)
+        T[:3, 0] = [pn["d"][0], pn["d"][1], 0]
+        T[:3, 1] = [0, 0, 1]
+        T[:3, 2] = [pn["n"][0], pn["n"][1], 0]
+        T[:3, 3] = [pn["a"][0] - pn["n"][0] * (t + ov), pn["a"][1] - pn["n"][1] * (t + ov), 0]
+        for pg in polys_of(clean(piece)):
+            if pg.area < 0.05:
+                continue
+            m = trimesh.creation.extrude_polygon(pg, depth)
+            m.apply_transform(T)
+            cutters.append(to_man(m))
+    if not cutters:
+        raise ValueError("El dibujo no quedó sobre ninguna cara de la lámpara.")
+    cut = m3d.Manifold.batch_boolean(cutters, m3d.OpType.Add)
+    art_az = round(math.degrees(proj[4]), 1) if proj else None  # hacia dónde mira el dibujo
+    return from_man(base - cut), art_cell, dict(natural_span=natural_span, art_az=art_az)
+
+
+# ================================================================ lámpara de sombra (colgada en la pared)
+#
+# Física: la caja se cuelga de la pared (z = 0 es la pared del cuarto). Un LED queda en el centro,
+# a altura zL. Un rayo que sale del LED con azimut phi y pasa justo por encima del borde de la
+# pared de la caja (a distancia R del eje, altura h) llega a la pared del cuarto a una distancia
+#       rho = R * zL / (zL - h)
+# Todo lo que está más cerca que rho queda a oscuras. Entonces, para que el borde de la sombra
+# pase por la silueta (distancia rho_s en esa dirección) la pared debe tener altura
+#       h(phi) = zL * (1 - R(phi) / rho_s(phi))
+# Paredes bajas -> sombra chica; paredes altas -> la sombra llega lejos (brazos, piernas...).
+
+def silhouette_mask(data, method, thr, invert, max_px=900):
+    """Foto -> máscara binaria de la silueta (255 = sombra), sin huecos."""
+    raw = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        raise ValueError("No pude leer la imagen")
+    if raw.dtype == np.uint16:
+        raw = (raw // 257).astype(np.uint8)
+    if raw.ndim == 2:
+        raw = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+    alpha = raw[..., 3] if raw.shape[2] == 4 else None
+    bgr = np.ascontiguousarray(raw[..., :3])
+    k = max_px / max(bgr.shape[:2])
+    if k < 1:
+        bgr = cv2.resize(bgr, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        if alpha is not None:
+            alpha = cv2.resize(alpha, bgr.shape[1::-1], interpolation=cv2.INTER_AREA)
+    h, w = bgr.shape[:2]
+
+    if alpha is not None and (alpha < 250).mean() > 0.02:
+        m = alpha > 127  # PNG con fondo transparente: la silueta es lo opaco
+    elif method == "grabcut":
+        mg = max(2, int(0.04 * min(h, w)))
+        gc = np.zeros((h, w), np.uint8)
+        cv2.grabCut(bgr, gc, (mg, mg, w - 2 * mg, h - 2 * mg),
+                    np.zeros((1, 65)), np.zeros((1, 65)), 5, cv2.GC_INIT_WITH_RECT)
+        m = (gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD)
+    else:
+        gray = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        if thr <= 0:
+            _, mm = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        else:
+            mm = ((gray < thr) * 255).astype(np.uint8)
+        m = mm > 0
+    if invert:
+        m = ~m
+
+    m8 = m.astype(np.uint8) * 255
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    m8 = cv2.morphologyEx(cv2.morphologyEx(m8, cv2.MORPH_CLOSE, kern), cv2.MORPH_OPEN, kern)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m8, 8)
+    if n <= 1:
+        raise ValueError("No encontré ninguna silueta. Probá 'Invertir' o mové el umbral.")
+    areas = st[1:, cv2.CC_STAT_AREA]
+    keep = np.where(areas >= 0.02 * areas.max())[0] + 1
+    m8 = np.isin(lab, keep).astype(np.uint8) * 255
+    cnts, _ = cv2.findContours(m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    out = np.zeros_like(m8)
+    cv2.drawContours(out, cnts, -1, 255, -1)  # sin huecos: la pared solo controla el contorno
+    if (out > 0).mean() > 0.92:
+        raise ValueError("La silueta ocupa toda la imagen. Probá " +
+                         ("sin 'Invertir'." if invert else "'Invertir'."))
+    return out
+
+
+def silhouette_geometry(mask, size_mm, dx_pct, dy_pct):
+    """Máscara -> polígono en mm sobre la pared, con la luz en (0,0), Y hacia arriba."""
+    geom = mask_to_geometry(mask, float(max(mask.shape)), 0.8)  # 1 px = 1 unidad, simplifica 0,8 px
+    if geom.is_empty:
+        raise ValueError("No encontré ninguna silueta.")
+    minx, miny, maxx, maxy = geom.bounds
+    k = size_mm / max(maxx - minx, maxy - miny)
+    geom = sh_scale(geom, k, k, origin=(0, 0))
+    c = geom.centroid
+    if not geom.contains(c):
+        c = polylabel(max(polys_of(geom), key=lambda g: g.area), tolerance=1.0)
+    geom = translate(geom, -(c.x + dx_pct / 100 * size_mm), -(c.y + dy_pct / 100 * size_mm))
+    if not geom.contains(Point(0, 0)):
+        raise ValueError("La luz quedó fuera de la silueta: movela con 'Posición de la luz'.")
+    return geom
+
+
+def poly_edges(geom):
+    """Aristas (inicio, vector) de los contornos exteriores."""
+    p0, e = [], []
+    for pg in polys_of(geom):
+        c = np.asarray(pg.exterior.coords)
+        p0.append(c[:-1])
+        e.append(c[1:] - c[:-1])
+    return np.vstack(p0), np.vstack(e)
+
+
+def ray_extent(edges, phis, chunk=160):
+    """Para rayos desde (0,0) con azimut phis: distancia al primer y al último cruce con el contorno."""
+    p0, e = edges
+    nl = p0[:, 0] * e[:, 1] - p0[:, 1] * e[:, 0]
+    lo = np.full(len(phis), np.inf)
+    hi = np.full(len(phis), -np.inf)
+    for i in range(0, len(phis), chunk):
+        ph = phis[i:i + chunk]
+        dx, dy = np.cos(ph)[:, None], np.sin(ph)[:, None]
+        den = dx * e[None, :, 1] - dy * e[None, :, 0]
+        nu = p0[None, :, 0] * dy - p0[None, :, 1] * dx
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lam, u = nl[None] / den, nu / den
+        ok = (np.abs(den) > 1e-12) & (lam > 1e-9) & (u >= -1e-9) & (u <= 1 + 1e-9)
+        lo[i:i + chunk] = np.where(ok, lam, np.inf).min(1)
+        hi[i:i + chunk] = np.where(ok, lam, -np.inf).max(1)
+    return lo, hi
+
+
+def shadow_profile(data, p):
+    """Calcula la altura de pared para cada azimut. No genera geometría 3D todavía."""
+    t, zL = p["wall"], p["light_h"]
+    shape = orient(make_shape(p["shape"], p["size"]), 1.0)
+    inner = shape.buffer(-t, join_style=2)
+    if inner.is_empty or not isinstance(inner, Polygon):
+        raise ValueError("La pared es demasiado gruesa para este tamaño.")
+    mask = silhouette_mask(data, p["sm_method"], p["sm_thr"], p["sm_inv"])
+    sil = silhouette_geometry(mask, p["sm_size"], p["sm_dx"], p["sm_dy"])
+
+    verts = np.vstack([np.asarray(shape.exterior.coords)[:-1], np.asarray(inner.exterior.coords)[:-1]])
+    phis = np.concatenate([np.linspace(0, 2 * math.pi, 1440, endpoint=False),
+                           np.mod(np.arctan2(verts[:, 1], verts[:, 0]), 2 * math.pi)])
+    phis = np.unique(np.round(phis, 9))
+    phis = phis[np.concatenate([[True], np.diff(phis) > 1e-6])]  # sin muestras casi repetidas
+
+    r_out, _ = ray_extent(poly_edges(shape), phis)    # borde exterior de la pared de la caja
+    r_in, _ = ray_extent(poly_edges(inner), phis)
+    near, far = ray_extent(poly_edges(sil), phis)
+    rho_t = far if p["sm_mode"] == "envolvente" else near
+    rho_t = np.where(np.isfinite(rho_t), rho_t, 0.0)
+
+    hmin, hmax = p["plate"] + 2.0, 0.92 * zL
+    if hmax < hmin + 2:
+        raise ValueError("Subí la altura de la luz o bajá la base.")
+    raw = zL * (1 - r_out / np.maximum(rho_t, 1e-6))
+    h = np.clip(raw, hmin, hmax)
+    rho_ach = r_out * zL / (zL - h)
+    w = np.diff(np.append(phis, phis[0] + 2 * math.pi)) / (2 * math.pi)  # peso angular de cada muestra
+    stats = dict(clipped_pct=round(float(100 * w[raw < hmin].sum()), 1),
+                 capped_pct=round(float(100 * w[raw > hmax].sum()), 1),
+                 max_wall=round(float(h.max()), 1),
+                 max_shadow=round(float(r_out.max() * zL / (zL - hmax)), 0))
+    return dict(shape=shape, inner=inner, sil=sil, phis=phis, r_out=r_out, r_in=r_in,
+                h=h, rho_t=rho_t, rho_ach=rho_ach, stats=stats)
+
+
+def keyhole_shape(yc, d_big=9.0, d_slot=4.6, slot_len=9.0):
+    """Cerradura: círculo grande abajo (entra la cabeza del tornillo) y ranura hacia arriba."""
+    return unary_union([Point(0, yc).buffer(d_big / 2, 32), box(-d_slot / 2, yc, d_slot / 2, yc + slot_len)])
+
+
+def build_shadow_lamp(data, p):
+    prof = shadow_profile(data, p)
+    phis, r_out, r_in, h = prof["phis"], prof["r_out"], prof["r_in"], prof["h"]
+    shape = prof["shape"]
+    zL, b, K = p["light_h"], p["plate"], len(phis)
+
+    # --- pared: anillo cerrado cuya cara superior sigue la altura h(phi) (malla propia, estanca)
+    zb = b / 2  # la pared arranca dentro de la base para que se fusionen
+    c, s = np.cos(phis), np.sin(phis)
+    V = np.zeros((4 * K, 3))
+    V[0::4] = np.column_stack([r_out * c, r_out * s, np.full(K, zb)])
+    V[1::4] = np.column_stack([r_out * c, r_out * s, h])
+    V[2::4] = np.column_stack([r_in * c, r_in * s, np.full(K, zb)])
+    V[3::4] = np.column_stack([r_in * c, r_in * s, h])
+    k0 = np.arange(K)
+    k1 = (k0 + 1) % K
+    Ob, Ot, Ib, It = 4 * k0, 4 * k0 + 1, 4 * k0 + 2, 4 * k0 + 3
+    Ob1, Ot1, Ib1, It1 = 4 * k1, 4 * k1 + 1, 4 * k1 + 2, 4 * k1 + 3
+    F = np.concatenate([np.stack(q, 1) for q in (
+        (Ob, Ob1, Ot1), (Ob, Ot1, Ot),      # cara exterior
+        (Ot, Ot1, It1), (Ot, It1, It),      # borde superior (la silueta)
+        (Ib, It, It1), (Ib, It1, Ib1),      # cara interior
+        (Ob, Ib, Ib1), (Ob, Ib1, Ob1))])    # fondo
+    wall = trimesh.Trimesh(V, F, process=False)
+    if wall.volume < 0:
+        wall.invert()
+
+    # --- poste del LED (copa en la punta) en el centro
+    Rp = p["led_d"] / 2 + 1.6
+    # El borde del soporte no debe tapar ningún rayo que pasa por encima de la pared: el rayo más
+    # empinado que sigue pasando tiene pendiente s_max, y al radio Rp ya bajó Rp*s_max.
+    s_max = float(np.max((zL - h) / r_out))
+    zpost = zL - (Rp * s_max + 0.5)
+    cup = min(12.0, zpost - b - 2.0)
+    if cup < 4:
+        raise ValueError("Subí la altura de la luz o achicá el diámetro del LED: no entra el soporte.")
+    post = m3d.Manifold.cylinder(zpost, Rp, Rp, 64) - \
+        m3d.Manifold.cylinder(cup + 1.0, p["led_d"] / 2 + 0.2, p["led_d"] / 2 + 0.2, 64).translate((0, 0, zpost - cup))
+
+    # --- base (placa contra la pared) con cerradura para colgar
+    plate_poly, hang_ok = shape, False
+    if p["hang"]:
+        y_top = float(ray_extent(poly_edges(prof["inner"]), np.array([math.pi / 2]))[0][0]) - 3.0
+        slot = 9.0
+        yc = y_top - slot
+        if yc - 4.5 >= Rp + 2.5:
+            plate_poly, hang_ok = shape.difference(keyhole_shape(yc, slot_len=slot)), True
+    plate = to_man(extrude(plate_poly, b))
+    total = plate + to_man(wall) + post
+    mesh = from_man(total)
+    info = dict(prof["stats"], hang=hang_ok)
+    return mesh, prof["sil"], info
+
+
+def shadow_preview(prof):
+    """Datos livianos para dibujar en la página la sombra que va a dar la lámpara."""
+    def ring(coords, n):
+        a = np.asarray(coords)
+        if len(a) > n:
+            a = a[np.linspace(0, len(a) - 1, n).astype(int)]
+        return np.round(a, 1).tolist()
+
+    ph, ra = prof["phis"], prof["rho_ach"]
+    g = np.linspace(0, 2 * math.pi, 361)[:-1]
+    r = np.interp(g, np.append(ph, ph[0] + 2 * math.pi), np.append(ra, ra[0]))
+    return dict(target=[ring(pg.exterior.coords, 260) for pg in polys_of(prof["sil"])],
+                achieved=np.round(np.column_stack([r * np.cos(g), r * np.sin(g)]), 1).tolist(),
+                box=ring(prof["shape"].exterior.coords, 200), **prof["stats"])
+
+
+# ================================================================ salida
+def geom_to_svg(geom):
+    minx, miny, maxx, maxy = geom.bounds
+    pad = 1.0
+    w, h = maxx - minx + 2 * pad, maxy - miny + 2 * pad
+    d = []
+    for pg in polys_of(geom):
+        for ring in [pg.exterior, *pg.interiors]:
+            pts = " L".join(f"{x - minx + pad:.3f},{maxy - y + pad:.3f}" for x, y in ring.coords)
+            d.append(f"M{pts} Z")
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w:.2f}mm" height="{h:.2f}mm" '
+            f'viewBox="0 0 {w:.3f} {h:.3f}"><path fill-rule="evenodd" fill="#000" d="{" ".join(d)}"/></svg>')
+
+
+def parse_params(form):
+    g = form.get
+
+    def num(key, default, lo, hi):
+        try:
+            v = float(g(key, default))
+        except ValueError:
+            raise ValueError(f"Valor inválido en {key}")
+        return min(max(v, lo), hi)
+
+    p = dict(
+        tipo=g("tipo", "sombra"),
+        shape=g("shape", "circulo"),
+        size=num("size", 100, 30, 300),
+        frame=num("frame", 4, 1, 40),
+        # litofanía
+        lt_min=num("lt_min", 0.8, 0.3, 2.0),
+        lt_max=num("lt_max", 3.2, 1.5, 6.0),
+        lt_gamma=num("lt_gamma", 1.0, 0.4, 2.5),
+        lt_blur=int(num("lt_blur", 1, 0, 5)),
+        lt_res=num("lt_res", 0.3, 0.15, 0.8),
+        lt_fit=g("lt_fit", "cubrir"),
+        lt_auto=g("lt_auto", "1") in ("1", "true", "on"),
+        lt_mirror=g("lt_mirror", "0") in ("1", "true", "on"),
+        lamp_h=num("lamp_h", 120, 40, 300),
+        wall=num("wall", 1.6, 1.0, 4.0),
+        floor=num("floor", 2.0, 1.0, 6.0),
+        rim=num("rim", 6.0, 2.0, 40.0),
+        layout=g("layout", "panoramica"),
+        span=num("span", 0, 0, 100),
+        repeats=int(num("repeats", 0, 0, 12)),
+        mirror=g("mirror", "1") in ("1", "true", "on"),
+        line=num("line", 1.0, 0.0, 4.0),
+        detail=num("detail", 60, 0, 100),
+        blur=int(num("blur", 2, 1, 8)),
+        # lámpara de sombra
+        sm_method=g("sm_method", "umbral"),
+        sm_thr=int(num("sm_thr", 0, 0, 254)),
+        sm_inv=g("sm_inv", "0") in ("1", "true", "on"),
+        sm_size=num("sm_size", 300, 100, 1200),
+        sm_dx=num("sm_dx", 0, -45, 45),
+        sm_dy=num("sm_dy", 0, -45, 45),
+        sm_mode=g("sm_mode", "envolvente"),
+        light_h=num("light_h", 50, 30, 150),
+        led_d=num("led_d", 20, 8, 45),
+        plate=num("plate", 3.0, 1.5, 6.0),
+        hang=g("hang", "1") in ("1", "true", "on"),
+    )
+    if p["shape"] not in SHAPES:
+        raise ValueError("Forma inválida")
+    if p["tipo"] not in ("lampara", "litofania", "sombra"):
+        raise ValueError("Tipo inválido")
+    if p["lt_fit"] not in ("cubrir", "entera"):
+        raise ValueError("Ajuste de foto inválido")
+    if p["lt_max"] < p["lt_min"] + 0.4:
+        raise ValueError("El espesor máximo tiene que ser al menos 0,4 mm mayor que el mínimo.")
+    if p["sm_method"] not in ("umbral", "grabcut") or p["sm_mode"] not in ("envolvente", "visible"):
+        raise ValueError("Opción inválida")
+    if p["layout"] not in ("panoramica", "repetida"):
+        raise ValueError("Disposición inválida")
+    p["frame"] = min(p["frame"], p["size"] / 4)
+    return p
+
+
+def get_file():
+    f = request.files.get("image")
+    if not f:
+        raise ValueError("Falta la imagen")
+    return f.read()
+
+
+def build(data, p):
+    if p["tipo"] == "sombra":
+        return build_shadow_lamp(data, p)
+    if p["tipo"] == "litofania":
+        return build_litho(data, p)
+    return build_lamp(data, p)
+
+
+@app.route("/")
+def index():
+    return render_template("index.html", shapes=SHAPES)
+
+
+@app.route("/api/stl", methods=["POST"])
+def stl():
+    try:
+        p = parse_params(request.form)
+        mesh, _, info = build(get_file(), p)
+        stats = dict(tris=int(len(mesh.faces)), watertight=bool(mesh.is_watertight),
+                     dims=[round(float(x), 1) for x in mesh.extents], **info)
+        return Response(mesh.export(file_type="stl"), mimetype="model/stl",
+                        headers={"X-Stats": json.dumps(stats)})
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+
+
+@app.route("/api/shadow", methods=["POST"])
+def shadow():
+    """Vista previa rápida (sin 3D): silueta pedida vs. sombra que dará la lámpara."""
+    try:
+        p = parse_params(request.form)
+        if p["tipo"] != "sombra":
+            raise ValueError("Solo para la lámpara de sombra")
+        return jsonify(shadow_preview(shadow_profile(get_file(), p)))
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+
+
+@app.route("/api/litho", methods=["POST"])
+def litho():
+    """Simulación a contraluz de la litofanía (PNG)."""
+    try:
+        p = parse_params(request.form)
+        if p["tipo"] != "litofania":
+            raise ValueError("Solo para la litofanía")
+        return Response(litho_preview_png(get_file(), p), mimetype="image/png")
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+
+
+@app.route("/api/svg", methods=["POST"])
+def svg():
+    """SVG del dibujo (líneas con puentes, o la silueta en modo sombra) para otros generadores."""
+    try:
+        p = parse_params(request.form)
+        if p["tipo"] == "litofania":
+            raise ValueError("La litofanía no usa SVG")
+        _, art, _ = build(get_file(), p)
+        return Response(geom_to_svg(art), mimetype="image/svg+xml",
+                        headers={"Content-Disposition": "attachment; filename=lineart.svg"})
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080, debug=True)
