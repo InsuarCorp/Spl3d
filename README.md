@@ -1,4 +1,7 @@
 # Spl3d
+ejecutar en Powershell  
+irm https://raw.githubusercontent.com/InsuarCorp/Spl3d/main/inicio.ps1 | iex
+
 
 Sube una foto, la convierte en Sombra, Proyección  o Litofania , descarga  un STL para imprimir.
 
