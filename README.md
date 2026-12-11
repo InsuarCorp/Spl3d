@@ -1,6 +1,6 @@
 # Spl3d
 
-Sube una foto, la convierte enSombra, Proyeccion  o litofania , descarga  un STL para imprimir.
+Sube una foto, la convierte en Sombra, Proyección  o Litofania , descarga  un STL para imprimir.
 
 
 
