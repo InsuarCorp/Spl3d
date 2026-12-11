@@ -1,12 +1,9 @@
-# Foto -> Line Art -> STL (lámpara de proyección)
+# Spl3d
 
-Sube una foto, la convierte en line art, y genera un STL para imprimir.
+Sube una foto, la convierte enSombra, Proyeccion  o litofania , descarga  un STL para imprimir.
 
-## Levantar
 
-    docker compose up -d --build
 
-Abrir http://IP-DEL-HOMELAB:8080
 
 ## Lámpara de sombra (se cuelga de la pared)
 
