@@ -12,6 +12,14 @@
   h1 { margin:0; font-size:19px; }
   main { display:grid; grid-template-columns:350px 1fr; gap:18px; padding:18px; max-width:1300px; margin:auto; }
   @media (max-width:860px){ main{grid-template-columns:1fr;} }
+  /* cada columna con su propio scroll vertical (en pantallas anchas) */
+  @media (min-width:861px){
+    main { height:calc(100vh - 56px); align-items:stretch; overflow:hidden; }
+    #left, #right { overflow-y:auto; min-height:0; scrollbar-width:thin; scrollbar-color:#3a3f4a transparent; }
+    #right { padding-right:4px; }
+    #left .row.bottom { position:sticky; bottom:-16px; background:var(--card); padding:10px 0 12px; margin:10px 0 -16px; }
+  }
+  #b_reset { flex:none; padding:6px 10px; font-size:12px; }
   .card { background:var(--card); border-radius:12px; padding:16px; }
   h2 { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--mut); margin:18px 0 0; padding-top:12px; border-top:1px solid var(--line); }
   h2:first-of-type { border:0; margin-top:6px; padding-top:0; }
@@ -50,7 +58,8 @@
 <body>
 <header><h1>💡 Diseños STL para lamparas  V{{ version }} </h1></header>
 <main>
-  <div class="card">
+  <div class="card" id="left">
+    <div class="row" style="margin:0 0 6px;justify-content:flex-end"><button class="sec" id="b_reset" type="button" title="Vuelve todos los parámetros a sus valores originales (no toca la imagen ni el tipo de modelo)">↺ Valores predeterminados</button></div>
     <h2>Imagen</h2>
     <input type="file" id="image" accept="image/*" multiple>
     <p class="hint hide" id="multihint"><span id="mh_txt"></span></p>
@@ -302,7 +311,7 @@
       <p class="hint">Para imprimir con boquilla de 0,4 mm, 0,8 mm o más.</p>
     </div>
 
-    <div class="row">
+    <div class="row bottom">
       <button class="sec" id="b_svg" disabled>SVG</button>
       <button id="b_stl" disabled>Descargar STL</button>
     </div>
@@ -337,6 +346,9 @@ const ids = ["tipo","shape","size","frame","lamp_h","wall","floor","rim","layout
   "lt_min","lt_max","lt_gamma","lt_blur","lt_res","lt_fit","lt_auto","lt_mirror",
   "lt_side","lt_lat","lt_top","lt_zoom","lt_pad","lt_diam","lt_ledh","lt_cable","lt_rot","lt_dx","lt_dy","lt_rep","lt_bg","lt_open","sm_auto","lt_geom","lt_arc","lt_hang","lt_hole","lt_stand","lt_dist","lt_dup","lt_lid","lt_led","lt_h","lt_contrast","lt_bright","lt_inv"];
 const $ = id => document.getElementById(id);
+// valores de fábrica de cada control (se leen del HTML antes de que se toque nada)
+const DEFAULTS = {};
+ids.forEach(i => { const e = $(i); DEFAULTS[i] = e.type === "checkbox" ? e.checked : e.value; });
 
 // ---------------------------------------------------------------- visor 3D
 const host = $("viewer");
@@ -571,6 +583,15 @@ const setRot = d => { let r = d === 0 ? 0 : +$("lt_rot").value + d; if (r > 180)
   $("lt_rot").value = r; $("lt_rot").dispatchEvent(new Event("input")); };
 ["lt_dx","lt_dy"].forEach(i => $(i).addEventListener("dblclick", () => { $(i).value = 0; $(i).dispatchEvent(new Event("input")); }));
 $("rot_l").onclick = () => setRot(-90); $("rot_r").onclick = () => setRot(90); $("rot_0").onclick = () => setRot(0);
+$("b_reset").onclick = () => {
+  ids.forEach(i => {
+    if (i === "tipo") return;   // el tipo de modelo se queda como está
+    const e = $(i);
+    if (e.type === "checkbox") e.checked = DEFAULTS[i]; else e.value = DEFAULTS[i];
+    e.dispatchEvent(new Event("input"));
+  });
+  framed = false; syncUI(); schedule();
+};
 $("image").addEventListener("change", async () => { framed = false; await prepare(); schedule(); });
 
 $("b_stl").onclick = () => {
