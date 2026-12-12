@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "1.8"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "1.9"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -276,7 +276,8 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
         border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
         if border:
             bgm[np.isin(lab, list(border))] = 255
-    img = np.dstack([gray, bgm.astype(np.float32)]).astype(np.float32)
+    # canales: 0 = brillo, 1 = fondo de la foto (255), 2 = fuera de la foto (255)
+    img = np.dstack([gray, bgm.astype(np.float32), np.zeros_like(gray)]).astype(np.float32)
 
     rot = int(p.get("lt_rot", 0)) % 360
     if rot:
@@ -290,41 +291,48 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
             M[0, 2] += nw / 2 - ww / 2
             M[1, 2] += nh / 2 - hh / 2
             img = cv2.warpAffine(np.ascontiguousarray(img), M, (nw, nh), flags=cv2.INTER_LINEAR,
-                                 borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255))
+                                 borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
         img = np.ascontiguousarray(img)
 
+    # Ventana (rectángulo) de la foto ORIGINAL que se ve en el cuerpo: según el ajuste, el zoom y el desplazamiento.
+    # Lo que la ventana toca fuera de la foto se rellena con el borde elegido, así se puede mover sin perder nada.
     h, w = img.shape[:2]
     ar = w_mm / h_mm
-    if p["lt_fit"] == "cubrir":  # recorta el centro de la foto a la proporción de la forma
-        if w / h > ar:
-            nw = int(round(h * ar)); x0 = (w - nw) // 2; img = img[:, x0:x0 + nw]
-        else:
-            nh = int(round(w / ar)); y0 = (h - nh) // 2; img = img[y0:y0 + nh, :]
-    elif p["lt_fit"] == "entera":  # foto entera, con bordes blancos (finos) si no coincide la proporción
-        if w / h > ar:
-            nh = int(round(w / ar)); pad = nh - h
-            img = cv2.copyMakeBorder(img, pad // 2, pad - pad // 2, 0, 0, cv2.BORDER_CONSTANT, value=(255, 255))
-        else:
-            nw = int(round(h * ar)); pad = nw - w
-            img = cv2.copyMakeBorder(img, 0, 0, pad // 2, pad - pad // 2, cv2.BORDER_CONSTANT, value=(255, 255))
+    fit = p["lt_fit"]
+    if fit == "estirar":
+        rw, rh = float(w), float(h)
+    elif (fit == "cubrir") == (w / h > ar):
+        rh, rw = float(h), h * ar
+    else:
+        rw, rh = float(w), w / ar
     z = p["lt_zoom"] / 100.0
-    if z > 1:  # acercar: se usa solo el centro de la foto
-        h2, w2 = img.shape[:2]
-        nh, nw = max(8, int(round(h2 / z))), max(8, int(round(w2 / z)))
-        y0, x0 = (h2 - nh) // 2, (w2 - nw) // 2
-        img = img[y0:y0 + nh, x0:x0 + nw]
-    gray = np.ascontiguousarray(img[..., 0])
-    bgs = np.ascontiguousarray(img[..., 1])
-    interp = cv2.INTER_AREA if gray.shape[1] > nx else cv2.INTER_LINEAR
-    g = cv2.resize(gray, (nx, ny), interpolation=interp)
-    bg = cv2.resize(bgs, (nx, ny), interpolation=interp) > 200
+    rw, rh = rw / z, rh / z
+    dx = p.get("lt_dx", 0) * (-1 if p["lt_mirror"] else 1)
+    cx = w / 2 - dx / 100.0 * rw
+    cy = h / 2 - p.get("lt_dy", 0) / 100.0 * rh
+    x0, y0 = cx - rw / 2, cy - rh / 2
+    f = min(1.0, 2.0 * nx / rw, 2.0 * ny / rh)   # reduce antes (promedio de áreas) para no perder detalle al achicar
+    if f < 1.0:
+        img = cv2.resize(img, (max(2, int(round(w * f))), max(2, int(round(h * f)))), interpolation=cv2.INTER_AREA)
+        fx, fy = img.shape[1] / w, img.shape[0] / h
+    else:
+        fx = fy = 1.0
+    sx, sy = nx / (rw * fx), ny / (rh * fy)
+    M = np.array([[sx, 0, -x0 * fx * sx], [0, sy, -y0 * fy * sy]], np.float64)
+    pad_g = 255.0 if (fit == "entera" and z <= 1.0 and not (p.get("lt_dx") or p.get("lt_dy"))) else 0.0
+    out = cv2.warpAffine(np.ascontiguousarray(img), M, (nx, ny), flags=cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_CONSTANT, borderValue=(255.0, 255.0, 255.0))
+    g, bg, outside = out[..., 0], out[..., 1] > 200, out[..., 2] > 127
+    if fit == "entera" and pad_g:        # foto entera sin mover: el sobrante es claro, como antes
+        outside = np.zeros_like(outside)
     if p.get("lt_bg") == "opaco" and bg.any():   # el fondo de la foto se vuelve pared gruesa: solo se ve la figura
         bg = cv2.erode(bg.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     if p["lt_blur"] > 0:
         k = 2 * p["lt_blur"] + 1
         g = cv2.GaussianBlur(g, (k, k), 0)
+    inside = g[~outside] if outside.any() and (~outside).any() else g
     if p["lt_auto"]:  # estira el contraste: usa todo el rango de espesores
-        lo, hi = np.percentile(g, [1, 99])
+        lo, hi = np.percentile(inside, [1, 99])
         v = np.clip((g - lo) / max(hi - lo, 1.0), 0, 1)
     else:
         v = g / 255.0
@@ -334,23 +342,10 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
     v = v ** p["lt_gamma"]
     if p.get("lt_bg") == "opaco" and bg.any():
         v = np.where(bg, 0.0, v)
-    if z < 1:  # alejar: la foto queda más chica en el centro y alrededor un borde oscuro (grueso) o claro (fino)
-        sh, sw = max(4, int(round(ny * z))), max(4, int(round(nx * z)))
-        canvas = np.full((ny, nx), 1.0 if p["lt_pad"] == "claro" else 0.0)
-        y0, x0 = (ny - sh) // 2, (nx - sw) // 2
-        canvas[y0:y0 + sh, x0:x0 + sw] = cv2.resize(v.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
-        v = canvas
+    if outside.any():   # fuera de la foto: borde oscuro (grueso) o claro (fino)
+        v = np.where(outside, 1.0 if p["lt_pad"] == "claro" else 0.0, v)
     if p["lt_mirror"]:
         v = v[:, ::-1]
-    sx, sy = int(round(p.get("lt_dx", 0) / 100.0 * nx)), int(round(p.get("lt_dy", 0) / 100.0 * ny))
-    if sx or sy:   # desplaza la foto dentro del cuerpo; lo que queda libre se rellena con el borde elegido
-        fill = 1.0 if p["lt_pad"] == "claro" else 0.0
-        out = np.full((ny, nx), fill)
-        ys, xs = max(0, sy), max(0, sx)
-        ye, xe = ny + min(0, sy), nx + min(0, sx)
-        if ye > ys and xe > xs:
-            out[ys:ye, xs:xe] = v[ys - sy:ye - sy, xs - sx:xe - sx]
-        v = out
     return np.ascontiguousarray(v, dtype=np.float64)
 
 
