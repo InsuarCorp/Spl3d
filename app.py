@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "1.3"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "1.4"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -277,6 +277,12 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
         else:
             nw = int(round(h * ar)); pad = nw - w
             gray = cv2.copyMakeBorder(gray, 0, 0, pad // 2, pad - pad // 2, cv2.BORDER_CONSTANT, value=255)
+    z = p["lt_zoom"] / 100.0
+    if z > 1:  # acercar: se usa solo el centro de la foto
+        h2, w2 = gray.shape
+        nh, nw = max(8, int(round(h2 / z))), max(8, int(round(w2 / z)))
+        y0, x0 = (h2 - nh) // 2, (w2 - nw) // 2
+        gray = gray[y0:y0 + nh, x0:x0 + nw]
     interp = cv2.INTER_AREA if gray.shape[1] > nx else cv2.INTER_LINEAR
     g = cv2.resize(gray, (nx, ny), interpolation=interp)
     if p["lt_blur"] > 0:
@@ -291,6 +297,12 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
     if p["lt_inv"]:
         v = 1.0 - v
     v = v ** p["lt_gamma"]
+    if z < 1:  # alejar: la foto queda más chica en el centro y alrededor un borde oscuro (grueso) o claro (fino)
+        sh, sw = max(4, int(round(ny * z))), max(4, int(round(nx * z)))
+        canvas = np.full((ny, nx), 1.0 if p["lt_pad"] == "claro" else 0.0)
+        y0, x0 = (ny - sh) // 2, (nx - sw) // 2
+        canvas[y0:y0 + sh, x0:x0 + sw] = cv2.resize(v.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
+        v = canvas
     if p["lt_mirror"]:
         v = v[:, ::-1]
     return np.ascontiguousarray(v, dtype=np.float64)
@@ -620,6 +632,15 @@ def curva_dims(p, data):
     return W, H, phi, W / phi
 
 
+def esfera_tapa(R, tmax, zc, half, overlap_deg):
+    """Casquete liso (mismo espesor que la pared) que cierra la entrada superior de la esfera."""
+    sh = m3d.Manifold.sphere(R, 160) - m3d.Manifold.sphere(R - tmax, 160)
+    a = math.pi / 2 - half + math.radians(overlap_deg)
+    H = 2.2 * R
+    cone = m3d.Manifold.cylinder(H, 0.0, H * math.tan(a), 160)
+    return (sh ^ cone).translate((0.0, 0.0, zc))
+
+
 def build_curva(data, p):
     """Cilindro (pantalla de lámpara) o esfera (bola): luz en el eje / centro; hasta 360° (cerrado)."""
     esfera = p["lt_geom"] == "esfera"
@@ -642,11 +663,31 @@ def build_curva(data, p):
         foot = shapely.MultiPoint([tuple(r) for r in row[::max(1, len(row) // 80)]] + [(0.0, 0.0)]).convex_hull
         slab = to_man(extrude(foot.buffer(6.0), LIT_SB))
         post = led_post(0.0, 0.0, zc - 3.0, LIT_SB, p["lt_led"])
-        mesh = from_man(union_all([to_man(shell), slab, post]))
+        parts = [to_man(shell), slab, post]
     else:
-        mesh = shell
+        parts = [to_man(shell)]
+    pieces = 1
+    lid = None
+    if esfera and closed and p["lt_top"] != "abierta":
+        half = H / R / 2
+        if p["lt_top"] == "cerrada":
+            ov = min(2.0, 0.6 * math.degrees(p["frame"] / R))
+            parts.append(esfera_tapa(R, tmax, zc, half, ov))
+        else:   # tapa aparte, con un aro que la centra en la entrada
+            dome = esfera_tapa(R, tmax, zc, half, 0.0)
+            zr = (R - tmax) * math.sin(half)
+            ro = (R - tmax) * math.cos(half) - 0.4
+            ring = m3d.Manifold.cylinder(zr + 3.0 - (zr - 4.0), ro, ro, 96).translate((0, 0, zc + zr - 4.0)) - \
+                m3d.Manifold.cylinder(10.0, ro - 1.6, ro - 1.6, 96).translate((0, 0, zc + zr - 5.0))
+            lid = union_all([dome, ring])
+            lb = lid.bounding_box()
+            lid = lid.translate((R + 30.0 - (lb[0] + lb[3]) / 2, -(lb[1] + lb[4]) / 2, -lb[2]))
+            pieces = 2
+    mesh = from_man(union_all(parts)) if len(parts) > 1 else shell
+    if lid is not None:
+        mesh = trimesh.util.concatenate([mesh, from_man(lid)])
     info = dict(t_min=round(float(t.min()), 2), t_max=round(float(t.max()), 2), px=int(t.size),
-                radio=round(R, 1), alto=round(H, 1), cerrada=bool(closed))
+                radio=round(R, 1), alto=round(H, 1), cerrada=bool(closed), piezas=pieces)
     return mesh, None, info
 
 
@@ -1386,6 +1427,9 @@ def parse_params(form):
         lt_arc=num("lt_arc", 180, 40, 360),
         lt_lat=num("lt_lat", 120, 40, 170),
         lt_side=g("lt_side", "afuera"),
+        lt_zoom=num("lt_zoom", 100, 30, 250),
+        lt_pad=g("lt_pad", "oscuro"),
+        lt_top=g("lt_top", "abierta"),
         lt_hang=g("lt_hang", "0") in ("1", "true", "on"),
         lt_hole=num("lt_hole", 4, 3, 8),
         lt_stand=g("lt_stand", "1") in ("1", "true", "on"),
@@ -1425,7 +1469,8 @@ def parse_params(form):
         raise ValueError("Forma inválida")
     if p["tipo"] not in ("lampara", "litofania", "sombra"):
         raise ValueError("Tipo inválido")
-    if p["lt_geom"] not in ("plano", "cilindro", "esfera", "cuadrado", "cubo") or p["lt_lid"] not in ("con", "sin") or p["lt_side"] not in ("afuera", "adentro"):
+    if p["lt_geom"] not in ("plano", "cilindro", "esfera", "cuadrado", "cubo") or p["lt_lid"] not in ("con", "sin") or p["lt_side"] not in ("afuera", "adentro") or p["lt_pad"] not in ("oscuro", "claro") \
+            or p["lt_top"] not in ("abierta", "tapa", "cerrada"):
         raise ValueError("Opción de litofanía inválida")
     if p["lt_fit"] not in ("cubrir", "entera", "estirar"):
         raise ValueError("Ajuste de foto inválido")
