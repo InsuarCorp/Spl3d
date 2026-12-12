@@ -5,7 +5,7 @@ $ZipUrl     = "https://github.com/InsuarCorp/Spl3d/archive/refs/heads/main.zip"
 $EntryPoint = "app.py"
 $Port       = 8080
 # ---------------------
-
+Start-Process -FilePath $BrowserPath -ArgumentList "--app=$Url --user-data-dir=$ProfileDir --ignore-gpu-blocklist" -Wait
 $AppDir   = "$env:TEMP\spl3d-runtime"
 $ZipPath  = "$env:TEMP\spl3d-main.zip"
 $VenvDir  = "$env:LOCALAPPDATA\spl3d-venv"
