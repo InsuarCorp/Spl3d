@@ -244,6 +244,11 @@
       <div class="row" style="gap:6px;margin:4px 0">
         <button type="button" id="rot_l">⟲ 90°</button><button type="button" id="rot_r">⟳ 90°</button><button type="button" id="rot_0">0°</button>
       </div>
+      <label>Mover la foto ← → (%) <b id="v_lt_dx">0</b></label>
+      <input type="range" id="lt_dx" min="-100" max="100" step="1" value="0">
+      <label>Mover la foto ↑ ↓ (%) <b id="v_lt_dy">0</b></label>
+      <input type="range" id="lt_dy" min="-100" max="100" step="1" value="0">
+      <p class="hint">Desplaza la foto dentro del cuerpo. Con "Tamaño de la foto" menor a 100 podés ubicarla donde quieras; lo que queda libre toma el borde elegido (oscuro/claro). Doble clic en el slider = volver a 0.</p>
       <div id="g_lt_rep">
         <label>Repetir la foto alrededor (veces) <b id="v_lt_rep">auto</b></label>
         <input type="range" id="lt_rep" min="0" max="8" step="1" value="0">
@@ -318,7 +323,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 const ids = ["tipo","shape","size","frame","lamp_h","wall","floor","rim","layout","span","repeats","mirror","detail","blur","line",
   "sm_method","sm_thr","sm_inv","sm_size","sm_dx","sm_dy","sm_mode","sm_holes","sm_lines","sm_cut","light_h","led_d","plate","hang",
   "lt_min","lt_max","lt_gamma","lt_blur","lt_res","lt_fit","lt_auto","lt_mirror",
-  "lt_side","lt_lat","lt_top","lt_zoom","lt_pad","lt_rot","lt_rep","lt_bg","lt_open","sm_auto","lt_geom","lt_arc","lt_hang","lt_hole","lt_stand","lt_dist","lt_dup","lt_lid","lt_led","lt_h","lt_contrast","lt_bright","lt_inv"];
+  "lt_side","lt_lat","lt_top","lt_zoom","lt_pad","lt_rot","lt_dx","lt_dy","lt_rep","lt_bg","lt_open","sm_auto","lt_geom","lt_arc","lt_hang","lt_hole","lt_stand","lt_dist","lt_dup","lt_lid","lt_led","lt_h","lt_contrast","lt_bright","lt_inv"];
 const $ = id => document.getElementById(id);
 
 // ---------------------------------------------------------------- visor 3D
@@ -508,7 +513,7 @@ function syncUI() {
   $("top_hint").textContent = $("lt_top").value === "cerrada" && $("lt_stand").checked
     ? "Ojo: cerrada del todo y con soporte, el LED queda encerrado. Sacá el soporte (el LED entra por abajo) o usá la tapa aparte."
     : $("lt_top").value === "tapa" ? "La tapa sale en el mismo STL, al lado, con un aro que la centra." : "Solo con arco de 360°.";
-  $("g_lt_pad").classList.toggle("hide", +$("lt_zoom").value >= 100);
+  $("g_lt_pad").classList.toggle("hide", +$("lt_zoom").value >= 100 && !(+$("lt_dx").value || +$("lt_dy").value));
   $("g_lt_rep").classList.toggle("hide", !(g === "cilindro" || g === "esfera"));
   if ($("lt_open").value === "abajo" && g === "esfera" && +$("lt_arc").value >= 360) $("lt_stand").checked = false;
   $("g_lt_side").classList.toggle("hide", plano && !$("lt_stand").checked);
@@ -545,6 +550,7 @@ ids.forEach(i => $(i).addEventListener("input", () => {
 }));
 const setRot = d => { let r = d === 0 ? 0 : +$("lt_rot").value + d; if (r > 180) r -= 360; if (r < -180) r += 360;
   $("lt_rot").value = r; $("lt_rot").dispatchEvent(new Event("input")); };
+["lt_dx","lt_dy"].forEach(i => $(i).addEventListener("dblclick", () => { $(i).value = 0; $(i).dispatchEvent(new Event("input")); }));
 $("rot_l").onclick = () => setRot(-90); $("rot_r").onclick = () => setRot(90); $("rot_0").onclick = () => setRot(0);
 $("image").addEventListener("change", async () => { framed = false; await prepare(); schedule(); });
 

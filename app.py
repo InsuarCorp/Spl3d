@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "1.7"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "1.8"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -342,6 +342,15 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
         v = canvas
     if p["lt_mirror"]:
         v = v[:, ::-1]
+    sx, sy = int(round(p.get("lt_dx", 0) / 100.0 * nx)), int(round(p.get("lt_dy", 0) / 100.0 * ny))
+    if sx or sy:   # desplaza la foto dentro del cuerpo; lo que queda libre se rellena con el borde elegido
+        fill = 1.0 if p["lt_pad"] == "claro" else 0.0
+        out = np.full((ny, nx), fill)
+        ys, xs = max(0, sy), max(0, sx)
+        ye, xe = ny + min(0, sy), nx + min(0, sx)
+        if ye > ys and xe > xs:
+            out[ys:ye, xs:xe] = v[ys - sy:ye - sy, xs - sx:xe - sx]
+        v = out
     return np.ascontiguousarray(v, dtype=np.float64)
 
 
@@ -1505,6 +1514,8 @@ def parse_params(form):
         lt_zoom=num("lt_zoom", 100, 30, 250),
         lt_pad=g("lt_pad", "oscuro"),
         lt_rot=int(num("lt_rot", 0, -180, 180)),
+        lt_dx=num("lt_dx", 0, -100, 100),
+        lt_dy=num("lt_dy", 0, -100, 100),
         lt_rep=int(num("lt_rep", 0, 0, 8)),
         lt_bg=g("lt_bg", "foto"),
         lt_open=g("lt_open", "arriba"),
