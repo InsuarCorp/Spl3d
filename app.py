@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "1.4"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "1.5"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -263,28 +263,63 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
     if alpha is not None:
         gray = gray * alpha + 255.0 * (1 - alpha)  # lo transparente cuenta como blanco
 
-    h, w = gray.shape
+    # canal 0 = brillo, canal 1 = fondo (255 = fondo de la foto: transparente o color liso del borde)
+    bgm = np.zeros(gray.shape, np.uint8)
+    if alpha is not None and (alpha < 0.5).mean() > 0.01:
+        bgm[alpha < 0.5] = 255
+    else:
+        g8 = np.clip(gray, 0, 255).astype(np.uint8)
+        edge = np.concatenate([g8[0], g8[-1], g8[:, 0], g8[:, -1]])
+        med = float(np.median(edge))
+        near = (np.abs(g8.astype(np.float32) - med) <= 16).astype(np.uint8)
+        n, lab = cv2.connectedComponents(near, connectivity=4)
+        border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
+        if border:
+            bgm[np.isin(lab, list(border))] = 255
+    img = np.dstack([gray, bgm.astype(np.float32)]).astype(np.float32)
+
+    rot = int(p.get("lt_rot", 0)) % 360
+    if rot:
+        if rot % 90 == 0:
+            img = np.rot90(img, k=-(rot // 90))
+        else:
+            hh, ww = img.shape[:2]
+            c, s_ = abs(math.cos(math.radians(rot))), abs(math.sin(math.radians(rot)))
+            nw, nh = int(round(ww * c + hh * s_)), int(round(hh * c + ww * s_))
+            M = cv2.getRotationMatrix2D((ww / 2, hh / 2), -rot, 1.0)
+            M[0, 2] += nw / 2 - ww / 2
+            M[1, 2] += nh / 2 - hh / 2
+            img = cv2.warpAffine(np.ascontiguousarray(img), M, (nw, nh), flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255))
+        img = np.ascontiguousarray(img)
+
+    h, w = img.shape[:2]
     ar = w_mm / h_mm
     if p["lt_fit"] == "cubrir":  # recorta el centro de la foto a la proporción de la forma
         if w / h > ar:
-            nw = int(round(h * ar)); x0 = (w - nw) // 2; gray = gray[:, x0:x0 + nw]
+            nw = int(round(h * ar)); x0 = (w - nw) // 2; img = img[:, x0:x0 + nw]
         else:
-            nh = int(round(w / ar)); y0 = (h - nh) // 2; gray = gray[y0:y0 + nh, :]
+            nh = int(round(w / ar)); y0 = (h - nh) // 2; img = img[y0:y0 + nh, :]
     elif p["lt_fit"] == "entera":  # foto entera, con bordes blancos (finos) si no coincide la proporción
         if w / h > ar:
             nh = int(round(w / ar)); pad = nh - h
-            gray = cv2.copyMakeBorder(gray, pad // 2, pad - pad // 2, 0, 0, cv2.BORDER_CONSTANT, value=255)
+            img = cv2.copyMakeBorder(img, pad // 2, pad - pad // 2, 0, 0, cv2.BORDER_CONSTANT, value=(255, 255))
         else:
             nw = int(round(h * ar)); pad = nw - w
-            gray = cv2.copyMakeBorder(gray, 0, 0, pad // 2, pad - pad // 2, cv2.BORDER_CONSTANT, value=255)
+            img = cv2.copyMakeBorder(img, 0, 0, pad // 2, pad - pad // 2, cv2.BORDER_CONSTANT, value=(255, 255))
     z = p["lt_zoom"] / 100.0
     if z > 1:  # acercar: se usa solo el centro de la foto
-        h2, w2 = gray.shape
+        h2, w2 = img.shape[:2]
         nh, nw = max(8, int(round(h2 / z))), max(8, int(round(w2 / z)))
         y0, x0 = (h2 - nh) // 2, (w2 - nw) // 2
-        gray = gray[y0:y0 + nh, x0:x0 + nw]
+        img = img[y0:y0 + nh, x0:x0 + nw]
+    gray = np.ascontiguousarray(img[..., 0])
+    bgs = np.ascontiguousarray(img[..., 1])
     interp = cv2.INTER_AREA if gray.shape[1] > nx else cv2.INTER_LINEAR
     g = cv2.resize(gray, (nx, ny), interpolation=interp)
+    bg = cv2.resize(bgs, (nx, ny), interpolation=interp) > 200
+    if p.get("lt_bg") == "opaco" and bg.any():   # el fondo de la foto se vuelve pared gruesa: solo se ve la figura
+        bg = cv2.erode(bg.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     if p["lt_blur"] > 0:
         k = 2 * p["lt_blur"] + 1
         g = cv2.GaussianBlur(g, (k, k), 0)
@@ -297,6 +332,8 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny):
     if p["lt_inv"]:
         v = 1.0 - v
     v = v ** p["lt_gamma"]
+    if p.get("lt_bg") == "opaco" and bg.any():
+        v = np.where(bg, 0.0, v)
     if z < 1:  # alejar: la foto queda más chica en el centro y alrededor un borde oscuro (grueso) o claro (fino)
         sh, sw = max(4, int(round(ny * z))), max(4, int(round(nx * z)))
         canvas = np.full((ny, nx), 1.0 if p["lt_pad"] == "claro" else 0.0)
@@ -541,7 +578,17 @@ def thickness_map(data, p, W, H, pitch, sides=True):
     ix, iy = nx - 2 * fx, ny - 2 * fp
     if ix < 8 or iy < 8:
         raise ValueError("El marco es demasiado grande para este tamaño.")
-    v = litho_brightness(data, p, W - (2 * f if sides else 0), H - 2 * f, ix, iy)
+    rep = int(p.get("lt_rep", 1))
+    Wi = W - (2 * f if sides else 0)
+    if rep > 1:   # la foto se repite 'rep' veces alrededor, cada una con su proporción natural
+        sx = max(8, (ix - 1) // rep) if not sides else max(8, ix // rep)
+        vs = litho_brightness(data, p, Wi / rep, H - 2 * f, sx, iy)
+        v = np.tile(vs, (1, rep))
+        if v.shape[1] < ix:
+            extra = ix - v.shape[1]
+            v = np.hstack([v, v[:, :extra] if not sides else np.repeat(v[:, -1:], extra, 1)])
+    else:
+        v = litho_brightness(data, p, Wi, H - 2 * f, ix, iy)
     t = np.full((ny, nx), float(p["lt_max"]))
     t[fp:fp + iy, fx:fx + ix] = p["lt_min"] + (1.0 - v) * (p["lt_max"] - p["lt_min"])
     return t
@@ -647,6 +694,10 @@ def build_curva(data, p):
     stand = p["lt_stand"]
     W, H, phi, R = curva_dims(p, data)
     closed = p["lt_arc"] >= 359.5
+    flip = esfera and closed and p["lt_open"] == "abajo"
+    if flip:   # entrada hacia abajo: se arma al revés (foto girada 180°) y se da vuelta toda la bola
+        stand = False
+        p = dict(p, lt_stand=False, lt_rot=((p["lt_rot"] + 180 + 180) % 360) - 180)
     tmax = float(p["lt_max"])
     rc = p["lt_led"] / 2 + 1.6
     if stand and R - tmax < rc + 2:
@@ -684,6 +735,12 @@ def build_curva(data, p):
             lid = lid.translate((R + 30.0 - (lb[0] + lb[3]) / 2, -(lb[1] + lb[4]) / 2, -lb[2]))
             pieces = 2
     mesh = from_man(union_all(parts)) if len(parts) > 1 else shell
+    if flip:
+        vv = np.array(mesh.vertices)
+        vv[:, 1] *= -1
+        vv[:, 2] = -vv[:, 2]
+        vv[:, 2] -= vv[:, 2].min()
+        mesh = trimesh.Trimesh(vv, mesh.faces, process=False)
     if lid is not None:
         mesh = trimesh.util.concatenate([mesh, from_man(lid)])
     info = dict(t_min=round(float(t.min()), 2), t_max=round(float(t.max()), 2), px=int(t.size),
@@ -1429,6 +1486,10 @@ def parse_params(form):
         lt_side=g("lt_side", "afuera"),
         lt_zoom=num("lt_zoom", 100, 30, 250),
         lt_pad=g("lt_pad", "oscuro"),
+        lt_rot=int(num("lt_rot", 0, -180, 180)),
+        lt_rep=int(num("lt_rep", 1, 1, 8)),
+        lt_bg=g("lt_bg", "foto"),
+        lt_open=g("lt_open", "arriba"),
         lt_top=g("lt_top", "abierta"),
         lt_hang=g("lt_hang", "0") in ("1", "true", "on"),
         lt_hole=num("lt_hole", 4, 3, 8),
@@ -1470,7 +1531,8 @@ def parse_params(form):
     if p["tipo"] not in ("lampara", "litofania", "sombra"):
         raise ValueError("Tipo inválido")
     if p["lt_geom"] not in ("plano", "cilindro", "esfera", "cuadrado", "cubo") or p["lt_lid"] not in ("con", "sin") or p["lt_side"] not in ("afuera", "adentro") or p["lt_pad"] not in ("oscuro", "claro") \
-            or p["lt_top"] not in ("abierta", "tapa", "cerrada"):
+            or p["lt_top"] not in ("abierta", "tapa", "cerrada") or p["lt_bg"] not in ("foto", "opaco") \
+            or p["lt_open"] not in ("arriba", "abajo"):
         raise ValueError("Opción de litofanía inválida")
     if p["lt_fit"] not in ("cubrir", "entera", "estirar"):
         raise ValueError("Ajuste de foto inválido")
