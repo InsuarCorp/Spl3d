@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "1.9"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "2.0"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -534,8 +534,8 @@ def ear_geom(shape, p):
     return Point(c).buffer(re, quad_segs=24), Point(c).buffer(rh, quad_segs=24)
 
 
-def led_post(x, y, z_top, base, led_d):
-    """Poste con una copa para el LED (copa abierta hacia arriba, borde a z_top)."""
+def led_post(x, y, z_top, base, led_d, cable=0.0):
+    """Poste con una copa para el LED (copa abierta hacia arriba, borde a z_top). Con cable>0 el poste es hueco."""
     rc = led_d / 2 + 1.6
     zb = max(z_top - 10.0, base)
     if z_top - zb < 6:
@@ -548,9 +548,29 @@ def led_post(x, y, z_top, base, led_d):
 
     parts = [cyl(rc, zb, z_top)]
     if zb > base + 0.1:
-        parts.append(cyl(4.0, base - 0.5, zb + 0.5))
+        parts.append(cyl(max(4.0, cable / 2 + 1.6), base - 0.5, zb + 0.5))
     post = union_all(parts)
     return post - cyl(led_d / 2 + 0.3, max(zb + 2.0, z_top - 8.0), z_top + 1.0)
+
+
+def led_bore(x, y, z_top, base, led_d, cable, z_low=-3.0, groove=True):
+    """Canal para el cable: agujero vertical desde abajo de la base hasta la copa + ranura de salida hacia +Y."""
+    if cable <= 0:
+        return None
+    zb = max(z_top - 10.0, base)
+    floor_z = max(zb + 2.0, z_top - 8.0)
+    m = trimesh.creation.cylinder(radius=cable / 2, height=floor_z + 0.6 - z_low, sections=32)
+    m.apply_translation([x, y, (floor_z + 0.6 + z_low) / 2])
+    cut = to_man(m)
+    if not groove:
+        return cut
+    w = cable + 1.0
+    groove = to_man(extrude(box(x - w / 2, y, x + w / 2, y + 200.0), 1.8 - z_low, z0=z_low))
+    return cut + groove
+
+
+def cut_bore(man, bore):
+    return man if bore is None else man - bore
 
 
 def stand_plano(mesh, shape, p):
@@ -569,8 +589,10 @@ def stand_plano(mesh, shape, p):
     ypost = p["lt_dist"] if out else tmax + p["lt_dist"]
     hw = (b[1][0] - b[0][0]) / 2 + 8
     slab = to_man(extrude(box(-hw, -(tmax + 8) if out else -8, hw, ypost + rc + 8), hs))
-    post = led_post(0.0, ypost, zc - 3.0, hs, p["lt_led"])
-    return from_man(union_all([to_man(plate), slab, post]))
+    zt = hs + p["lt_ledh"] if p["lt_ledh"] > 0 else zc - 3.0
+    post = led_post(0.0, ypost, zt, hs, p["lt_led"], p["lt_cable"])
+    body = union_all([to_man(plate), slab, post])
+    return from_man(cut_bore(body, led_bore(0.0, ypost, zt, hs, p["lt_led"], p["lt_cable"])))
 
 
 def thickness_map(data, p, W, H, pitch, sides=True):
@@ -678,7 +700,7 @@ def curva_dims(p, data):
     if esfera:                      # el tamaño es el diámetro; la foto cubre arco x cobertura vertical
         R = p["size"] / 2
         return R * phi, R * math.radians(p["lt_lat"]), phi, R
-    W = p["size"]
+    W = p["lt_diam"] / 2 * phi if p["lt_diam"] > 0 else p["size"]
     H = p["lt_h"] if p["lt_h"] > 0 else W / min(max(photo_aspect(data), 0.4), 2.5)
     return W, H, phi, W / phi
 
@@ -733,7 +755,11 @@ def build_curva(data, p):
         row = P0[-1, :, :2]
         foot = shapely.MultiPoint([tuple(r) for r in row[::max(1, len(row) // 80)]] + [(0.0, 0.0)]).convex_hull
         slab = to_man(extrude(foot.buffer(6.0), LIT_SB))
-        post = led_post(0.0, 0.0, zc - 3.0, LIT_SB, p["lt_led"])
+        zt = LIT_SB + p["lt_ledh"] if p["lt_ledh"] > 0 else zc - 3.0
+        if p["lt_ledh"] > 0 and zt > z0 + H - 2.0:
+            raise ValueError("La torre del LED queda más alta que el cuerpo: bajá la altura del LED.")
+        post = led_post(0.0, 0.0, zt, LIT_SB, p["lt_led"], p["lt_cable"])
+        bore = led_bore(0.0, 0.0, zt, LIT_SB, p["lt_led"], p["lt_cable"])
         parts = [to_man(shell), slab, post]
     else:
         parts = [to_man(shell)]
@@ -754,7 +780,10 @@ def build_curva(data, p):
             lb = lid.bounding_box()
             lid = lid.translate((R + 30.0 - (lb[0] + lb[3]) / 2, -(lb[1] + lb[4]) / 2, -lb[2]))
             pieces = 2
-    mesh = from_man(union_all(parts)) if len(parts) > 1 else shell
+    if len(parts) > 1:
+        mesh = from_man(cut_bore(union_all(parts), bore if stand else None))
+    else:
+        mesh = shell
     if flip:
         vv = np.array(mesh.vertices)
         vv[:, 1] *= -1
@@ -823,7 +852,9 @@ def build_caja(files, p):
         ox = S + 20.0
         bot = to_man(panel_shell(tmap(photos[5], sb, sb), sb, sb, (ox, 0, 0), (1, 0, 0), (0, -1, 0), (0, 0, -1), p))
         if stand:
-            bot = bot + led_post(ox, 0.0, Hh / 2 - 3.0, (tmax - 0.3) if p["lt_side"] == "afuera" else 1.0, p["lt_led"])
+            bb = (tmax - 0.3) if p["lt_side"] == "afuera" else 1.0
+            bot = cut_bore(bot + led_post(ox, 0.0, Hh / 2 - 3.0, bb, p["lt_led"], p["lt_cable"]),
+                           led_bore(ox, 0.0, Hh / 2 - 3.0, bb, p["lt_led"], p["lt_cable"], z_low=-3.0, groove=False))
         body = from_man(union_all(shells))
         meshes = [body, from_man(bot)]
     else:
@@ -831,8 +862,11 @@ def build_caja(files, p):
         if stand:
             si = S - 2 * tmax + 2.0
             parts.append(to_man(extrude(box(-si / 2, -si / 2, si / 2, si / 2), LIT_SB)))
-            parts.append(led_post(0.0, 0.0, Hh / 2 - 3.0, LIT_SB, p["lt_led"]))
-        meshes = [from_man(union_all(parts))]
+            parts.append(led_post(0.0, 0.0, Hh / 2 - 3.0, LIT_SB, p["lt_led"], p["lt_cable"]))
+        un = union_all(parts)
+        if stand:
+            un = cut_bore(un, led_bore(0.0, 0.0, Hh / 2 - 3.0, LIT_SB, p["lt_led"], p["lt_cable"]))
+        meshes = [from_man(un)]
         if p["lt_lid"] == "con" or p["lt_hang"]:
             ox = S + 20.0
             lip = S - 2 * tmax - 0.6
@@ -1509,6 +1543,9 @@ def parse_params(form):
         lt_zoom=num("lt_zoom", 100, 30, 250),
         lt_pad=g("lt_pad", "oscuro"),
         lt_rot=int(num("lt_rot", 0, -180, 180)),
+        lt_diam=num("lt_diam", 0, 0, 400),
+        lt_ledh=num("lt_ledh", 0, 0, 300),
+        lt_cable=num("lt_cable", 5, 0, 10),
         lt_dx=num("lt_dx", 0, -100, 100),
         lt_dy=num("lt_dy", 0, -100, 100),
         lt_rep=int(num("lt_rep", 0, 0, 8)),
