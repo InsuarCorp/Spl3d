@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "1.5"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "1.6"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -578,7 +578,7 @@ def thickness_map(data, p, W, H, pitch, sides=True):
     ix, iy = nx - 2 * fx, ny - 2 * fp
     if ix < 8 or iy < 8:
         raise ValueError("El marco es demasiado grande para este tamaño.")
-    rep = int(p.get("lt_rep", 1))
+    rep = max(1, int(p.get("lt_rep", 1)))
     Wi = W - (2 * f if sides else 0)
     if rep > 1:   # la foto se repite 'rep' veces alrededor, cada una con su proporción natural
         sx = max(8, (ix - 1) // rep) if not sides else max(8, ix // rep)
@@ -688,6 +688,21 @@ def esfera_tapa(R, tmax, zc, half, overlap_deg):
     return (sh ^ cone).translate((0.0, 0.0, zc))
 
 
+def resolve_rep(p, data, W, H, closed, esfera):
+    """lt_rep=0 (auto): tantas copias como entren sin deformar la foto (bola y tubo cerrado); si no, 1."""
+    if p["lt_rep"] != 0:
+        return p
+    rep, auto = 1, False
+    if closed or esfera:
+        a = photo_aspect(data)
+        if abs(p["lt_rot"]) % 180 == 90:
+            a = 1.0 / a
+        fr = 0 if closed else 2 * p["frame"]
+        rep = int(min(8, max(1, round((W - fr) / max(1.0, H - 2 * p["frame"]) / a))))
+        auto = True
+    return dict(p, lt_rep=rep, lt_fit="entera" if auto and p["lt_fit"] == "cubrir" else p["lt_fit"])
+
+
 def build_curva(data, p):
     """Cilindro (pantalla de lámpara) o esfera (bola): luz en el eje / centro; hasta 360° (cerrado)."""
     esfera = p["lt_geom"] == "esfera"
@@ -703,6 +718,7 @@ def build_curva(data, p):
     if stand and R - tmax < rc + 2:
         raise ValueError("El LED no entra: agrandá el tamaño, abrí más el arco o usá un LED más chico.")
     pitch = max(p["lt_res"], math.sqrt(W * H / 160_000))
+    p = resolve_rep(p, data, W, H, closed, esfera)
     t = thickness_map(data, p, W, H, pitch, sides=not closed)
     z0 = (LIT_SB - 1.5) if stand else 0.0
     P, N, R, zc = (surf_esfera if esfera else surf_cilindro)(W, H, phi, t.shape[1], t.shape[0], z0)
@@ -861,7 +877,9 @@ def litho_preview_png(files, p):
         img = np.hstack(row[:-1])
     else:
         W, H, phi, R = curva_dims(p, files[0])
-        img = render_light(thickness_map(files[0], p, W, H, W / 640, sides=p["lt_arc"] < 359.5), p)
+        cl = p["lt_arc"] >= 359.5
+        p = resolve_rep(p, files[0], W, H, cl, p["lt_geom"] == "esfera")
+        img = render_light(thickness_map(files[0], p, W, H, W / 640, sides=not cl), p)
     ok, png = cv2.imencode(".png", img)
     return png.tobytes()
 
@@ -1487,7 +1505,7 @@ def parse_params(form):
         lt_zoom=num("lt_zoom", 100, 30, 250),
         lt_pad=g("lt_pad", "oscuro"),
         lt_rot=int(num("lt_rot", 0, -180, 180)),
-        lt_rep=int(num("lt_rep", 1, 1, 8)),
+        lt_rep=int(num("lt_rep", 0, 0, 8)),
         lt_bg=g("lt_bg", "foto"),
         lt_open=g("lt_open", "arriba"),
         lt_top=g("lt_top", "abierta"),

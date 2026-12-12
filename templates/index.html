@@ -245,9 +245,9 @@
         <button type="button" id="rot_l">⟲ 90°</button><button type="button" id="rot_r">⟳ 90°</button><button type="button" id="rot_0">0°</button>
       </div>
       <div id="g_lt_rep">
-        <label>Repetir la foto alrededor (veces) <b id="v_lt_rep">1</b></label>
-        <input type="range" id="lt_rep" min="1" max="8" step="1" value="1">
-        <p class="hint">Con 1, la foto se estira por toda la vuelta y se recortan cabeza y pies. Con 3 en una bola o tubo de 360° queda casi cuadrada: usá "Foto entera sin deformar" y se ve la figura completa.</p>
+        <label>Repetir la foto alrededor (veces) <b id="v_lt_rep">auto</b></label>
+        <input type="range" id="lt_rep" min="0" max="8" step="1" value="0">
+        <p class="hint">Auto: pone las copias que entran sin deformar ni recortar la foto (en bola y tubo de 360°, la figura se ve completa). Con 1 se estira por toda la vuelta.</p>
       </div>
       <label>Fondo de la foto</label>
       <select id="lt_bg">
@@ -530,7 +530,7 @@ function syncUI() {
 }
 
 ids.forEach(i => $(i).addEventListener("input", () => {
-  const v = $("v_" + i); if (v && i !== "repeats" && i !== "span" && i !== "sm_thr" && i !== "lt_h") v.textContent = $(i).value;
+  const v = $("v_" + i); if (v && i !== "repeats" && i !== "span" && i !== "sm_thr" && i !== "lt_h") v.textContent = (i === "lt_rep" && $(i).value === "0") ? "auto" : $(i).value;
   if (i === "tipo" || i === "shape" || i === "layout" || i === "lt_geom" || i === "lt_stand" || i === "lt_open") framed = false;
   syncUI(); schedule();
 }));
