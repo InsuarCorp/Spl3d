@@ -323,9 +323,18 @@ const $ = id => document.getElementById(id);
 
 // ---------------------------------------------------------------- visor 3D
 const host = $("viewer");
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+let renderer;
+for (const opt of [{ antialias: true, alpha: true }, { antialias: false, alpha: true },
+                   { antialias: false, alpha: true, failIfMajorPerformanceCaveat: false, powerPreference: "low-power" }]) {
+  try { renderer = new THREE.WebGLRenderer(opt); break; } catch (e) { renderer = null; }
+}
+if (!renderer) {   // sin WebGL: la página sigue funcionando y el STL se genera igual
+  host.insertAdjacentHTML("afterbegin", '<p style="padding:20px;color:#f88">El navegador no pudo iniciar el visor 3D (WebGL). El STL se genera igual: descargalo con el botón. Cerrá y abrí la ventana, o activá la aceleración por hardware.</p>');
+  renderer = { domElement: document.createElement("canvas"), setPixelRatio() {}, setSize() {}, render() {}, dispose() {}, setClearColor() {}, getContext() { return null; }, set outputColorSpace(v) {}, set toneMapping(v) {}, set shadowMap(v) {}, info: {} };
+}
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 host.insertBefore(renderer.domElement, host.firstChild);
+renderer.domElement.addEventListener("webglcontextlost", e => { e.preventDefault(); setTimeout(() => location.reload(), 300); });
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(40, 1, 0.5, 5000);
 camera.up.set(0, 0, 1);
