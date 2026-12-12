@@ -109,4 +109,4 @@ Stop-Spl3dServer
 Set-Location $env:TEMP
 Remove-Item -Recurse -Force $AppDir -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $ProfileDir -ErrorAction SilentlyContinue
-Write-Host "Sesión cerrada y archivos temporales eliminados." -ForegroundColor DarkGray
+Write-Host "Sesión cerrada y archivos temporales eliminados." -ForegroundColor DarkGray 
