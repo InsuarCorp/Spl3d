@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "2.2"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "2.3"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -1476,7 +1476,10 @@ def build_shadow_lamp(data, p):
     total = plate + wall_m + post
     mesh = from_man(total)
     if ncut:  # fuera restos microscópicos que deja el corte
-        allp = mesh.split(only_watertight=False)
+        try:
+            allp = mesh.split(only_watertight=False)
+        except ImportError:   # falta scipy/networkx en el servidor: se omite la limpieza en vez de fallar
+            allp = [mesh]
         parts = [m for m in allp if abs(m.volume) > 30.0]  # láminas sueltas de menos de ~3 mm de lado
         if len(parts) < len(allp):
             mesh = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]

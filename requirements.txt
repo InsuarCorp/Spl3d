@@ -7,3 +7,4 @@ trimesh
 mapbox-earcut
 manifold3d
 Pillow
+scipy
