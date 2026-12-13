@@ -15,7 +15,7 @@ from shapely.ops import unary_union, nearest_points, polylabel
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
-VERSION = "2.3"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
+VERSION = "2.2"   # sube 0,1 en cada corrección (1.1, 1.2, 1.3 ...)
 
 SHAPES = ["cuadrado", "circulo", "hexagono", "triangulo", "corazon", "estrella", "rect_redondeado"]
 # repeticiones del dibujo alrededor de la lámpara cuando el usuario deja "auto"
@@ -246,7 +246,7 @@ def prepare_art(art, line_mm, bridge_mm=1.0):
 # menos luz cuanto más grueso es. Zonas oscuras de la foto = gruesas, zonas claras = finas.
 #       espesor = t_min + (1 - brillo) * (t_max - t_min)
 
-def litho_brightness(data, p, w_mm, h_mm, nx, ny, ret_bg=False):
+def litho_brightness(data, p, w_mm, h_mm, nx, ny):
     """Foto -> matriz de brillo 0..1 de ny x nx muestras que cubren w_mm x h_mm (fila 0 = arriba)."""
     raw = decode_image(data)
     if raw is None:
@@ -259,11 +259,7 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny, ret_bg=False):
     else:
         if raw.shape[2] == 4:
             alpha = raw[..., 3].astype(np.float32) / 255.0
-        ch = p.get("lt_chan", "lum")   # tinte: se usa un solo canal de color en vez de la luminosidad
-        if ch in ("rojo", "verde", "azul"):
-            gray = raw[..., {"rojo": 2, "verde": 1, "azul": 0}[ch]].astype(np.float32)
-        else:
-            gray = cv2.cvtColor(np.ascontiguousarray(raw[..., :3]), cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gray = cv2.cvtColor(np.ascontiguousarray(raw[..., :3]), cv2.COLOR_BGR2GRAY).astype(np.float32)
     if alpha is not None:
         gray = gray * alpha + 255.0 * (1 - alpha)  # lo transparente cuenta como blanco
 
@@ -348,55 +344,9 @@ def litho_brightness(data, p, w_mm, h_mm, nx, ny, ret_bg=False):
         v = np.where(bg, 0.0, v)
     if outside.any():   # fuera de la foto: borde oscuro (grueso) o claro (fino)
         v = np.where(outside, 1.0 if p["lt_pad"] == "claro" else 0.0, v)
-    bgf = bg | outside
     if p["lt_mirror"]:
         v = v[:, ::-1]
-        bgf = bgf[:, ::-1]
-    if ret_bg:
-        return np.ascontiguousarray(v, dtype=np.float64), np.ascontiguousarray(bgf)
     return np.ascontiguousarray(v, dtype=np.float64)
-
-
-def relief_depth(v, bg, p):
-    """Brillo (0..1) -> profundidad (0..1, 1 = más alto): volúmenes suaves + detalle fino, con el fondo plano si se pide."""
-    m = min(v.shape)
-    vol, det = p.get("rl_vol", 40) / 100.0, p.get("rl_det", 40) / 100.0
-    v32 = v.astype(np.float32)
-    low = cv2.GaussianBlur(v32, (0, 0), max(1.5, 0.07 * m))
-    d = (1 - vol) * v32 + vol * low
-    d = d + det * 1.2 * (v32 - cv2.GaussianBlur(v32, (0, 0), max(1.0, 0.015 * m)))
-    fig = ~bg if (p.get("lt_bg") == "opaco" and bg.any() and (~bg).any()) else None
-    ref = d[fig] if fig is not None else d
-    lo, hi = np.percentile(ref, [1, 99])
-    dn = np.clip((d - lo) / max(hi - lo, 1e-6), 0, 1)
-    if fig is not None:   # figura despegada de un fondo plano
-        dn = np.where(fig, 0.2 + 0.8 * dn, 0.0)
-    return dn.astype(np.float64)
-
-
-def litho_v(data, p, w_mm, h_mm, nx, ny):
-    """Matriz 'v' (0..1) que define el espesor: t = min + (1-v)(max-min).
-    Litofanía: v = brillo. Bajorrelieve: v = 1 - profundidad (lo más alto es lo más grueso)."""
-    if p.get("lt_mode") != "relieve":
-        return litho_brightness(data, p, w_mm, h_mm, nx, ny)
-    v, bg = litho_brightness(data, p, w_mm, h_mm, nx, ny, ret_bg=True)
-    ext = p.get("_depth")
-    if ext:   # mapa de profundidad propio (blanco = más cerca)
-        v = litho_brightness(ext, dict(p, lt_bg="foto", lt_chan="lum"), w_mm, h_mm, nx, ny)
-        bg = np.zeros(v.shape, bool)
-        p = dict(p, lt_bg="foto")
-    return 1.0 - relief_depth(v, bg, p)
-
-
-def shade_relief(t, p, pitch=None):
-    """Vista previa del bajorrelieve: luz rasante desde arriba a la izquierda."""
-    pitch = pitch or max(0.3, p["lt_res"])
-    gy, gx = np.gradient(t.astype(np.float32), pitch)
-    n = np.dstack([-gx, -gy, np.ones_like(gx)])
-    n /= np.linalg.norm(n, axis=2, keepdims=True)
-    L = np.array([-0.55, -0.55, 0.65], np.float32); L /= np.linalg.norm(L)
-    sh = np.clip(n @ L, 0, 1) * 0.8 + 0.2
-    return sh
 
 
 def litho_inscribed(data, p, inner, bbox, nx, ny):
@@ -422,7 +372,7 @@ def litho_inscribed(data, p, inner, bbox, nx, ny):
     h = w / a
     dx, dy = (x1 - x0) / (nx - 1), (y1 - y0) / (ny - 1)
     rx, ry = max(4, int(round(w / dx)) + 1), max(4, int(round(h / dy)) + 1)
-    vr = litho_v(data, p, w, h, rx, ry)
+    vr = litho_brightness(data, p, w, h, rx, ry)
     v = np.ones((ny, nx))
     ix, iy = int(round((cx - w / 2 - x0) / dx)), int(round((y1 - (cy + h / 2)) / dy))
     ix, iy = max(0, min(ix, nx - rx)), max(0, min(iy, ny - ry))
@@ -444,7 +394,7 @@ def litho_field(data, p, pitch):
     if p["lt_fit"] == "entera":
         v = litho_inscribed(data, p, inner, (x0, y0, x1, y1), nx, ny)
     else:
-        v = litho_v(data, p, w, h, nx, ny)
+        v = litho_brightness(data, p, w, h, nx, ny)
     t = p["lt_min"] + (1.0 - v) * (p["lt_max"] - p["lt_min"])
     return t, (x0, y0, x1, y1), shape, inner
 
@@ -520,8 +470,6 @@ def litho_preview_plano(data, p):
     t, (x0, y0, x1, y1), shape, inner = litho_field(data, p, 1.0 / s)
     k = math.log(1 / 0.06) / (p["lt_max"] - p["lt_min"])  # el más grueso deja pasar ~6 %
     light = np.exp(-k * (t - p["lt_min"]))
-    if p.get("lt_mode") == "relieve":
-        light = shade_relief(t, p, 1.0 / s)
     W, H = int(round((maxx - minx) * s)) + 1, int(round((maxy - miny) * s)) + 1
 
     def px(pts):
@@ -668,14 +616,14 @@ def thickness_map(data, p, W, H, pitch, sides=True):
         for k in range(rep):
             j = k % len(ph)
             if j not in cache:
-                cache[j] = litho_v(ph[j], p, Wi / rep, H - 2 * f, sx, iy)
+                cache[j] = litho_brightness(ph[j], p, Wi / rep, H - 2 * f, sx, iy)
             cols.append(cache[j])
         v = np.hstack(cols)
         if v.shape[1] < ix:
             extra = ix - v.shape[1]
             v = np.hstack([v, v[:, :extra] if not sides else np.repeat(v[:, -1:], extra, 1)])
     else:
-        v = litho_v(data[0] if isinstance(data, (list, tuple)) else data, p, Wi, H - 2 * f, ix, iy)
+        v = litho_brightness(data[0] if isinstance(data, (list, tuple)) else data, p, Wi, H - 2 * f, ix, iy)
     t = np.full((ny, nx), float(p["lt_max"]))
     t[fp:fp + iy, fx:fx + ix] = p["lt_min"] + (1.0 - v) * (p["lt_max"] - p["lt_min"])
     return t
@@ -947,9 +895,6 @@ def build_caja(files, p):
 
 
 def render_light(t, p):
-    if p.get("lt_mode") == "relieve":
-        sh = shade_relief(t, p)
-        return (sh[..., None] * np.array([205, 222, 240], np.float32)).clip(0, 255).astype(np.uint8)
     k = math.log(1 / 0.06) / (p["lt_max"] - p["lt_min"])
     light = np.exp(-k * (t - p["lt_min"]))
     warm = np.array([200, 232, 255], np.float32)
@@ -1590,11 +1535,8 @@ def parse_params(form):
         size=num("size", 100, 30, 300),
         frame=num("frame", 4, 1, 40),
         # litofanía
-        lt_min=num("lt_min", 0.8, 0.3, 6.0),
-        lt_max=num("lt_max", 3.2, 1.5, 15.0),
-        lt_chan=g("lt_chan", "lum"),
-        rl_vol=num("rl_vol", 40, 0, 100),
-        rl_det=num("rl_det", 30, 0, 100),
+        lt_min=num("lt_min", 0.8, 0.3, 2.0),
+        lt_max=num("lt_max", 3.2, 1.5, 6.0),
         lt_gamma=num("lt_gamma", 1.0, 0.4, 2.5),
         lt_blur=int(num("lt_blur", 1, 0, 5)),
         lt_res=num("lt_res", 0.3, 0.15, 0.8),
@@ -1658,17 +1600,8 @@ def parse_params(form):
     )
     if p["shape"] not in SHAPES:
         raise ValueError("Forma inválida")
-    if p["tipo"] not in ("lampara", "litofania", "sombra", "bajorrelieve"):
+    if p["tipo"] not in ("lampara", "litofania", "sombra"):
         raise ValueError("Tipo inválido")
-    if p["lt_chan"] not in ("lum", "rojo", "verde", "azul"):
-        raise ValueError("Canal de color inválido")
-    p["lt_mode"] = "luz"
-    p["_depth"] = None
-    if p["tipo"] == "bajorrelieve":   # mismo motor que la litofanía, pero la altura sale de la profundidad
-        p["tipo"], p["lt_mode"] = "litofania", "relieve"
-        df = request.files.get("depth")
-        p["_depth"] = df.read() if df else None
-        p["_depth"] = p["_depth"] or None
     if p["lt_geom"] not in ("plano", "cilindro", "esfera", "cuadrado", "cubo") or p["lt_lid"] not in ("con", "sin") or p["lt_side"] not in ("afuera", "adentro") or p["lt_pad"] not in ("oscuro", "claro") \
             or p["lt_top"] not in ("abierta", "tapa", "cerrada") or p["lt_bg"] not in ("foto", "opaco") \
             or p["lt_open"] not in ("arriba", "abajo"):
